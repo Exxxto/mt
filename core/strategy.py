@@ -98,6 +98,14 @@ class DeployPlanner:
         diagnostic_enabled = bool(self.diagnostics and self.diagnostics.enabled)
         decision_started = time.perf_counter() if diagnostic_enabled else None
         affordable = [card for card in cards if card.cost <= elixir]
+        selector = getattr(self, "dataset_selector", None)
+        if selector is not None:
+            choice = selector.choose(cards, elixir, state)
+            if diagnostic_enabled:
+                self._record_decision(cards, affordable, elixir, state, choice,
+                                      "dataset_coverage" if choice else "dataset_no_safe_choice",
+                                      action_id, frame_id, decision_started, elixir_certainty)
+            return choice
         if not affordable:
             if diagnostic_enabled:
                 reason = "no_cards" if not cards else "insufficient_elixir"
@@ -586,6 +594,13 @@ class DeployPlanner:
                             "recognition_duration_ms": recognition_duration_ms,
                         },
                     )
+                    if getattr(self, "dataset_selector", None) is not None:
+                        self.diagnostics.event(
+                            "collection_purchase", frame_id=frame_id, action_id=action_id,
+                            source="DeployPlanner.play",
+                            data={**result.as_dict(), "name": choice.name,
+                                  "name_is_object_label": False},
+                        )
                 if result.status is not ActionStatus.CONFIRMED:
                     transaction_status = result.status.value
                     if result.status in (ActionStatus.UNKNOWN, ActionStatus.INTERRUPTED):
@@ -619,6 +634,32 @@ class DeployPlanner:
                 bought.append(choice.name)
                 elixir = read
                 elixir_certainty = "observed"
+                if getattr(self, "dataset_selector", None) is not None:
+                    time.sleep(0.8)
+                    try:
+                        settled = self._take_screenshot("collection_post_animation", action_id, timeout=5)
+                    except Exception:
+                        settled = None
+                    if settled is None:
+                        reason = "collection_capture_failed"
+                        break
+                    screen, captured_at = settled, self._last_capture_at
+                    frame_id = self.diagnostics.frame_id(screen) if diagnostic_enabled else None
+                    if diagnostic_enabled:
+                        self.diagnostics.event("collection_post_animation", frame_id=frame_id,
+                                               action_id=action_id, source="DeployPlanner.play",
+                                               data={"name": choice.name, "status": "CONFIRMED",
+                                                     "frame_before": before_frame_id,
+                                                     "frame_after": result.frame_after,
+                                                     "name_is_object_label": False})
+                    if self.reader.phase(screen) != "deploy":
+                        reason = "phase_ended"
+                        break
+                    elixir = self._read_elixir(screen)
+                    if elixir is None:
+                        reason = "no_elixir"
+                        break
+                    last_observed_elixir = elixir
                 continue
             # A successful buy spends elixir and takes the card off the shelf, so
             # only treat it as "bench full" when the balance did not drop AND the

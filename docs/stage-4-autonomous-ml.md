@@ -94,6 +94,47 @@ Individual commands include `audit`, `prepare`, `label`, `validate`, `contact`,
 and writes predictions to local diagnostics JSONL; it never changes `RunState` or
 game decisions. Training checkpoints support resumption.
 
+## Targeted collection
+
+`--collect-dataset` is a separate experimental mode. It enables action
+verification and bench observations, records frames, preserves stale-frame
+rejection, and stops after 30 minutes by default. It only considers recognized,
+visible, affordable shop cards and ranks them by known independent-match count,
+reliable sample count, validation support, then cost. It pauses buying when the
+game state is uncertain. The ordinary strategy path remains unchanged.
+
+After MuMuPlayer is running, use `adb devices` to find its serial and set:
+
+```powershell
+$env:ADB_SERIAL = '127.0.0.1:16384' # substitute the serial printed by adb devices
+$env:ADB_SCREENSHOT_MODE = 'pull'
+```
+
+Start the first session with a 30-minute duration, 2 GiB recording cap, and 1
+GiB free-space reserve:
+
+```powershell
+.\.venv\Scripts\python.exe bot.py --collect-dataset --duration 1800 --diagnostics-dir D:\merge-tactics-bot-recordings --diagnostics-max-mb 2048 --min-free-mb 1024
+```
+
+Then process and train the local recordings:
+
+```powershell
+$env:MT_RECORDINGS_DIR = 'D:\merge-tactics-bot-recordings'
+$env:MT_ARTIFACTS_DIR = 'D:\merge-tactics-bot-ml-artifacts'
+.\.venv-ml\Scripts\python.exe -m utils.ml_pipeline run-all
+```
+
+The convenience script `.\.collect-and-train.ps1` runs both commands in
+sequence with the same defaults. Recording stops on the duration, file-size, or
+free-space limit; diagnostic close writes the final summary. `coverage.json`
+reports reliable examples, independent matches, distinct visual pose proxies,
+bench and field counts, known stars, exported train/validation counts, and
+underrepresented classes. `purchase-research` only promotes bench candidates
+when a single addition remains stable and both template matching and DINOv2
+agree across the post-purchase and settled frames. Field matches remain
+unlabeled candidates unless independent ownership and identity evidence exists.
+
 ## Results from this checkout
 
 The initial BenchReader pass found 321 reliable template-plus-temporal

@@ -11,10 +11,12 @@ results screen, forever. No GUI.
 """
 
 import argparse
+import json
 import math
 import platform
 import subprocess
 import time
+from pathlib import Path
 
 import cv2
 import numpy as np
@@ -384,6 +386,15 @@ class MergeTacticsBot:
 
         previous_iteration_at = None
         while True:
+            if getattr(self, "collection_root", None) is not None:
+                from core.dataset_collection import check_storage
+                if (not check_storage(self.collection_root, 0, self.collection_reserve_bytes)
+                        or self.diagnostics._size_limited):
+                    logger.warning("[COLLECT] recording limit or free-space reserve reached; stopping")
+                    self.diagnostics.event("collection_limit_reached", source="MergeTacticsBot.run",
+                                           data={"reason": "free_space_or_recording_cap"})
+                    self.collection_finish_reason = "collection_limit"
+                    break
             iteration_at = time.monotonic()
             if previous_iteration_at is not None and diagnostics_enabled(self):
                 pause_ms = round((iteration_at - previous_iteration_at) * 1000)
@@ -395,6 +406,8 @@ class MergeTacticsBot:
             previous_iteration_at = iteration_at
             if deadline and time.time() >= deadline:
                 logger.info("[BOT] duration reached, stopping")
+                if getattr(self, "collection_root", None) is not None:
+                    self.collection_finish_reason = "duration_limit"
                 break
 
             try:
@@ -510,7 +523,28 @@ def main():
                         help="require visual confirmation before updating purchase state")
     parser.add_argument("--max-frame-age", type=positive_seconds, default=3.0,
                         help="maximum observation age before re-capturing (seconds; default: 3)")
+    parser.add_argument("--collect-dataset", action="store_true",
+                        help="collect targeted data with verified actions and recording limits")
+    parser.add_argument("--coverage-file", default=str(Path(__file__).resolve().parent / "ml_artifacts" / "coverage.json"),
+                        help="coverage statistics used by targeted collection")
+    parser.add_argument("--min-free-mb", type=positive_int, default=1024,
+                        help="minimum free disk space retained while collecting (MiB)")
     args = parser.parse_args()
+
+    collection_coverage = None
+    if args.collect_dataset:
+        from core.dataset_collection import check_storage
+        args.verify_actions = args.observe_bench = args.record_frames = True
+        if args.duration is None:
+            args.duration = 1800
+        if not math.isfinite(args.duration) or args.duration <= 0:
+            parser.error("--collect-dataset requires a positive finite duration")
+        root = Path(args.diagnostics_dir)
+        root.mkdir(parents=True, exist_ok=True)
+        if not check_storage(root, args.diagnostics_max_mb * 1024 * 1024, args.min_free_mb * 1024 * 1024):
+            parser.error("insufficient free space for recording limit and reserve")
+        coverage_path = Path(args.coverage_file)
+        collection_coverage = json.loads(coverage_path.read_text(encoding="utf-8")) if coverage_path.exists() else {}
 
     diagnostics = None
     if args.diagnostics or args.record_frames or args.verify_actions or args.observe_bench:
@@ -522,6 +556,8 @@ def main():
                 max_bytes=args.diagnostics_max_mb * 1024 * 1024,
             )
         except Exception as exc:
+            if args.collect_dataset:
+                raise RuntimeError("cannot start required collection recording") from exc
             logger.warning("[DIAGNOSTICS] could not start session: %s", exc)
 
     finish_reason = "normal"
@@ -535,7 +571,15 @@ def main():
                                max_frame_age_seconds=args.max_frame_age)
                if args.verify_actions else
                MergeTacticsBot(diagnostics=diagnostics) if diagnostics is not None else MergeTacticsBot())
+        if args.collect_dataset:
+            from core.dataset_collection import TargetedPurchaseSelector
+            bot.game_logic.planner.dataset_selector = TargetedPurchaseSelector(collection_coverage)
+            bot.collection_root = Path(args.diagnostics_dir)
+            bot.collection_reserve_bytes = args.min_free_mb * 1024 * 1024
+            bot.collection_finish_reason = "normal"
         bot.run(auto_search=not args.no_search, duration=args.duration)
+        if args.collect_dataset:
+            finish_reason = bot.collection_finish_reason
     except KeyboardInterrupt:
         finish_reason = "keyboard_interrupt"
         logger.info("[BOT] interrupted by user")
@@ -548,7 +592,10 @@ def main():
                 diagnostics.close(finish_reason)
             except Exception as exc:
                 logger.warning("[DIAGNOSTICS] could not close session: %s", exc)
+    if args.collect_dataset and finish_reason == "keyboard_interrupt":
+        return 130
+    return 0
 
 
 if __name__ == "__main__":
-    main()
+    raise SystemExit(main())

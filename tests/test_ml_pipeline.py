@@ -1,4 +1,5 @@
 import json
+import os
 import subprocess
 import sys
 import tempfile
@@ -27,6 +28,62 @@ from utils.ml_embeddings import cosine_margin_match, prototype_scores
 
 
 class MLPipelineTests(unittest.TestCase):
+    def test_purchase_label_requires_full_action_and_visual_provenance(self):
+        label = {"bbox": [160, 1200, 230, 1280], "source": "purchase_dino_temporal",
+                 "status": "reliable_pseudo", "class_name": "knight", "score": .9,
+                 "stars": None, "action_id": "a1", "frame_before": 1,
+                 "frame_after": 2, "frame_id": 3,
+                 "evidence": ["confirmed_purchase", "single_stable_addition", "occupied_slot",
+                              "template_identity", "template_embedding", "prototype_margin",
+                              "same_identity_neighbor"]}
+        self.assertTrue(is_reliable_label(label, 900, 1600))
+        self.assertFalse(is_reliable_label({**label, "action_id": None}, 900, 1600))
+        self.assertFalse(is_reliable_label({**label, "frame_after": 1}, 900, 1600))
+        self.assertFalse(is_reliable_label({**label, "evidence": ["confirmed_purchase"]}, 900, 1600))
+
+    def test_ml_paths_can_be_configured_without_moving_existing_recordings(self):
+        with tempfile.TemporaryDirectory() as temp:
+            env = dict(os.environ, MT_RECORDINGS_DIR=str(Path(temp) / "recordings"),
+                       MT_ARTIFACTS_DIR=str(Path(temp) / "artifacts"))
+            output = subprocess.check_output(
+                [sys.executable, "-c", "from utils.ml_pipeline import RECORDINGS,ARTIFACTS; "
+                 "print(RECORDINGS); print(ARTIFACTS)"], env=env, text=True).splitlines()
+            self.assertEqual(output, [env["MT_RECORDINGS_DIR"], env["MT_ARTIFACTS_DIR"]])
+
+    def test_coverage_counts_independent_non_holdout_examples_and_exported_objects(self):
+        from utils.ml_pipeline import summarize_coverage
+
+        base = {"session_id": "s", "match_id": "m1", "slot": 0, "class_name": "archer",
+                "status": "reliable_pseudo", "source": "bench_reader", "score": 0.9,
+                "evidence": ["occupied_slot", "same_identity_neighbor"], "stars": None,
+                "bbox": [160, 1200, 200, 1280], "split": "train"}
+        labels = [{**base, "frame_id": 1}, {**base, "frame_id": 2},
+                  {**base, "frame_id": 3, "match_id": "m2", "split": "validation"},
+                  {**base, "frame_id": 4, "match_id": "held", "split": "test"}]
+        hashes = {("s", "m1", 1, 0): 0, ("s", "m1", 2, 0): 1,
+                  ("s", "m2", 3, 0): 0, ("s", "held", 4, 0): 0}
+        provenance = [{"class_name": "archer", "objects": 1, "split": "train"},
+                      {"class_name": "archer", "objects": 1, "split": "validation"}]
+        report = summarize_coverage(labels, provenance, hashes, {"archer", "knight"})
+        archer = report["classes"]["archer"]
+        self.assertEqual(archer["reliable_examples"], 2)
+        self.assertEqual(archer["independent_matches"], 2)
+        self.assertEqual(archer["pose_clusters"], 1)
+        self.assertEqual((archer["train_examples"], archer["validation_examples"]), (1, 1))
+        self.assertEqual(archer["field_examples"], 0)
+        self.assertIn("knight", report["underrepresented"])
+
+    def test_prepare_cache_survives_project_relocation_without_ambiguous_matches(self):
+        from utils.ml_pipeline import relocated_cache_entry
+
+        entry = {"size": 100, "mtime_ns": 42, "sha256": "abc", "phash": "123"}
+        old = r"C:\old\recordings\session-123\frames\000001.png"
+        new = Path("D:/new/recordings/session-123/frames/000001.png")
+        self.assertEqual(relocated_cache_entry({old: entry}, new, 100, 42), entry)
+        self.assertIsNone(relocated_cache_entry({old: entry}, new, 101, 42))
+        duplicate = r"C:\other\recordings\session-123\frames\000001.png"
+        self.assertIsNone(relocated_cache_entry({old: entry, duplicate: entry}, new, 100, 42))
+
     def test_field_candidates_never_become_training_identity_labels(self):
         candidate = field_research_candidate(
             {"session_id": "s", "match_id": "match-001", "frame_id": 10},
@@ -136,7 +193,7 @@ class MLPipelineTests(unittest.TestCase):
                                  "session_id": "s", "session_dir": str(session),
                                  "match_id": "match-001", "frame_id": frame_id,
                                  "phase": "deploy", "split": "train", "selected": True})
-                frames.append({"path": str(image_path), "sha256": str(frame_id),
+                frames.append({"path": str(Path(temp) / "old" / f"{frame_id}.png"), "sha256": str(frame_id),
                                "session_id": "s", "session_dir": str(session),
                                "match_id": "match-001", "frame_id": frame_id,
                                "split": "train", "selected": True,
@@ -152,6 +209,7 @@ class MLPipelineTests(unittest.TestCase):
 
         self.assertEqual(len(labels), 10)
         self.assertEqual(sum(row["status"] == "reliable_pseudo" for row in labels), 2)
+        self.assertTrue(all(str(session) in row["image"] for row in labels))
 
     def test_prototype_match_requires_similarity_and_class_margin(self):
         result = cosine_margin_match({"archer": 0.91, "barbarian": 0.62}, 0.75, 0.12)

@@ -19,6 +19,31 @@ class DeployPlannerChoiceTests(unittest.TestCase):
     def test_empty_shop_returns_no_choice(self):
         self.assertIsNone(self.planner.choose([], 10, RunState()))
 
+    def test_targeted_selector_prioritizes_rare_available_nonduplicate(self):
+        from core.dataset_collection import TargetedPurchaseSelector
+        selector = TargetedPurchaseSelector({"classes": {
+            "archer": {"reliable_examples": 12, "independent_matches": 3},
+            "knight": {"reliable_examples": 2, "independent_matches": 1},
+            "goblin": {"reliable_examples": 0, "independent_matches": 0}}})
+        rare = ShopCard("knight", 2, (100, 100), visual_state="light")
+        common = ShopCard("archer", 1, (200, 100), visual_state="light")
+        dim = ShopCard("goblin", 1, (300, 100), visual_state="dim")
+        self.assertIs(selector.choose([common, rare, dim], 2, RunState()), rare)
+        self.assertIs(selector.choose([common, rare], 1, RunState()), common)
+        self.assertIsNone(selector.choose([rare], 2, RunState(copies={"knight": 1})))
+        self.assertIsNone(selector.choose([rare], 2, RunState(sync_required=True)))
+
+    def test_collection_planner_uses_separate_selector_while_default_is_unchanged(self):
+        from core.dataset_collection import TargetedPurchaseSelector
+        rare = ShopCard("goblin", 1, (100, 100), visual_state="light")
+        target = ShopCard("knight", 2, (200, 100), visual_state="light")
+        state = RunState()
+        self.assertIs(self.planner.choose([rare, target], 5, state), target)
+        self.planner.dataset_selector = TargetedPurchaseSelector({"classes": {
+            "goblin": {"reliable_examples": 0, "independent_matches": 0},
+            "knight": {"reliable_examples": 10, "independent_matches": 2}}})
+        self.assertIs(self.planner.choose([rare, target], 5, state), rare)
+
     def test_no_affordable_cards_returns_no_choice(self):
         self.assertIsNone(self.planner.choose([card("knight", 2)], 1, RunState()))
 
@@ -353,6 +378,38 @@ class DeployPlannerExecutionTests(unittest.TestCase):
 
         self.assertEqual(result["bought"], ["knight"])
         self.assertEqual(state.copies, {"knight": 1})
+
+    @patch("core.strategy.time.sleep")
+    def test_collection_records_confirmed_purchase_with_both_frames(self, _sleep):
+        from core.adb_controller import ADBActionResult
+        from core.dataset_collection import TargetedPurchaseSelector
+        before, after, settled = object(), object(), object()
+        offered = ShopCard("knight", 2, (100, 100), slot_index=0, visual_state="light")
+        planner, reader, adb, _ = self.planner(
+            frames=[after, settled], elixir_by_frame={before: 3, after: 1, settled: 1},
+            cards_by_frame={before: [offered], after: [ShopCard("archer", 1, (100, 100), slot_index=0)]})
+        planner.verify_actions = True
+        planner.dataset_selector = TargetedPurchaseSelector({})
+        planner.diagnostics = Mock(enabled=True)
+        planner.diagnostics.new_action_id.return_value = "a1"
+        planner.diagnostics.record_frame.side_effect = lambda image, **kw: 1 if image is before else 2
+        planner.diagnostics.frame_id.side_effect = lambda image: 1 if image is before else 2
+        adb.tap = lambda *args, **kwargs: ADBActionResult("succeeded", 0, 1)
+        planner.play(before, RunState(), max_buys=1)
+        events = [call for call in planner.diagnostics.event.call_args_list
+                  if call.args[0] == "collection_purchase"]
+        self.assertEqual(len(events), 1)
+        self.assertEqual(events[0].kwargs["action_id"], "a1")
+        data = events[0].kwargs["data"]
+        self.assertEqual((data["frame_before"], data["frame_after"]), (1, 2))
+        self.assertEqual((data["status"], data["name"]), ("CONFIRMED", "knight"))
+        self.assertEqual(data["observation_before"]["elixir"], 3)
+        self.assertEqual(data["observation_after"]["elixir"], 1)
+        self.assertEqual(adb.screenshots, 2)
+        planner.diagnostics.record_frame.assert_any_call(settled, reason="collection_post_animation")
+        self.assertTrue(any(call.args[0] == "collection_post_animation" and
+                            call.kwargs["action_id"] == "a1"
+                            for call in planner.diagnostics.event.call_args_list))
 
     @patch("core.strategy.time.sleep")
     def test_full_spend_and_unit_increase_confirm_when_shop_is_unrecognized(self, _sleep):

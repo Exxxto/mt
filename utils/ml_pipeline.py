@@ -18,8 +18,8 @@ import numpy as np
 
 
 ROOT = Path(__file__).resolve().parents[1]
-RECORDINGS = ROOT / "recordings"
-ARTIFACTS = ROOT / "ml_artifacts"
+RECORDINGS = Path(os.environ.get("MT_RECORDINGS_DIR", ROOT / "recordings"))
+ARTIFACTS = Path(os.environ.get("MT_ARTIFACTS_DIR", ROOT / "ml_artifacts"))
 HOLDOUT = ROOT / "tests" / "fixtures" / "bench_stage4_holdout.json"
 ALGORITHM_VERSION = "bench-pseudo-v2"
 NEAR_DUP_PHASH_DISTANCE = 1
@@ -249,11 +249,18 @@ def is_reliable_label(label: dict, width: int, height: int) -> bool:
         return False
     evidence = set(label.get("evidence") or [])
     source = label.get("source")
-    required_evidence = ({"occupied_slot", "template_embedding", "prototype_margin",
-                         "same_identity_neighbor"} if source == "dino_template_temporal" else
-                        {"occupied_slot", "same_identity_neighbor"})
+    required_evidence = ({"confirmed_purchase", "single_stable_addition", "occupied_slot",
+                          "template_identity", "template_embedding", "prototype_margin",
+                          "same_identity_neighbor"} if source == "purchase_dino_temporal" else
+                         {"occupied_slot", "template_embedding", "prototype_margin",
+                          "same_identity_neighbor"} if source == "dino_template_temporal" else
+                         {"occupied_slot", "same_identity_neighbor"})
+    if source == "purchase_dino_temporal":
+        ids = (label.get("frame_before"), label.get("frame_after"), label.get("frame_id"))
+        if not label.get("action_id") or not all(isinstance(value, int) for value in ids) or not ids[0] < ids[1] < ids[2]:
+            return False
     return (
-        source in {"bench_reader", "dino_template_temporal"}
+        source in {"bench_reader", "dino_template_temporal", "purchase_dino_temporal"}
         and label.get("status") == "reliable_pseudo"
         and isinstance(label.get("class_name"), str)
         and label.get("score", 0) >= load_config()["label_score_threshold"]
@@ -314,6 +321,102 @@ def slot_crop(image, slot_index: int):
         raise ValueError("slot index must be from 0 to 4")
     x0 = 160 + 94 * slot_index
     return image[1190:1360, x0:x0 + 94], (x0, 1190)
+
+
+def summarize_coverage(labels: list[dict], provenance: list[dict], hashes: dict,
+                       catalog: set[str]) -> dict:
+    """Count distinct visual samples, excluding held-out matches and uncertain labels."""
+    grouped = collections.defaultdict(list)
+    for label in labels:
+        if (label.get("split") not in {"train", "validation"}
+                or _group_key(label) in FIXED_TEST_MATCHES
+                or not is_reliable_label(label, 900, 1600)):
+            continue
+        key = (label["session_id"], label["match_id"], label["frame_id"], label["slot"])
+        if key in hashes:
+            grouped[key].append(label)
+    samples = collections.defaultdict(list)
+    matches = collections.defaultdict(set)
+    local_hashes = collections.defaultdict(list)
+    poses = collections.defaultdict(list)
+    for key, candidates in sorted(grouped.items()):
+        names = {row["class_name"] for row in candidates}
+        if len(names) != 1:
+            continue
+        name = names.pop()
+        value = hashes[key]
+        local_key = (name, key[0], key[1], key[3])
+        if any(_hamming(value, prior) <= 4 for prior in local_hashes[local_key]):
+            continue
+        local_hashes[local_key].append(value)
+        samples[name].append(key)
+        matches[name].add((key[0], key[1]))
+        if not any(_hamming(value, prior) <= 4 for prior in poses[name]):
+            poses[name].append(value)
+    exported = collections.Counter((row.get("class_name"), row.get("split"))
+                                   for row in provenance if row.get("objects") == 1
+                                   and row.get("split") in {"train", "validation"})
+    result = {}
+    for name in sorted(catalog | set(samples)):
+        train, validation = exported[name, "train"], exported[name, "validation"]
+        result[name] = {"reliable_examples": len(samples[name]),
+                        "independent_matches": len(matches[name]),
+                        "pose_clusters": len(poses[name]),
+                        "bench_examples": len(samples[name]), "field_examples": 0,
+                        "known_stars": [], "train_examples": train,
+                        "validation_examples": validation}
+    underrepresented = [name for name, row in result.items()
+                        if row["train_examples"] < 12 or row["validation_examples"] < 2
+                        or row["independent_matches"] < 2]
+    return {"classes": result, "underrepresented": underrepresented,
+            "method": "distinct bench crop perceptual hashes; test matches excluded",
+            "pose_clusters_are_visual_proxies": True}
+
+
+def coverage() -> dict:
+    labels = _load_jsonl(ARTIFACTS / "labels.jsonl")
+    labels += _load_jsonl(ARTIFACTS / "embedding_labels.jsonl")
+    labels += _load_jsonl(ARTIFACTS / "purchase_labels.jsonl")
+    field_labels = _load_jsonl(ARTIFACTS / "purchase_field_labels.jsonl")
+    paths = {}
+    if RECORDINGS.is_dir():
+        for session in RECORDINGS.iterdir():
+            if session.is_dir():
+                for frame in discover_frames(session):
+                    paths[(frame["session_id"], frame["match_id"], frame["frame_id"])] = frame["path"]
+    hashes = {}
+    last_frame_key, image = None, None
+    for label in labels:
+        if label.get("split") not in {"train", "validation"} or not is_reliable_label(label, 900, 1600):
+            continue
+        frame_key = (label["session_id"], label["match_id"], label["frame_id"])
+        if frame_key not in paths:
+            continue
+        if frame_key != last_frame_key:
+            image = cv2.imread(paths[frame_key])
+            last_frame_key = frame_key
+        if image is None or image.shape[:2] != (1600, 900):
+            continue
+        crop, _ = slot_crop(image, label["slot"])
+        hashes[(*frame_key, label["slot"])] = _phash(crop)
+    catalog = {path.stem.split("__", 1)[0] for path in (ROOT / "templates/units").glob("*.png")}
+    provenance = _load_jsonl(ARTIFACTS / "dataset" / "provenance.jsonl")
+    result = summarize_coverage(labels, provenance, hashes, catalog)
+    for label in field_labels:
+        row = result["classes"].setdefault(label["class_name"], {
+            "reliable_examples": 0, "independent_matches": 0, "pose_clusters": 0,
+            "bench_examples": 0, "field_examples": 0, "known_stars": [],
+            "train_examples": 0, "validation_examples": 0})
+        row["field_examples"] += 1
+    purchase_candidates = _load_jsonl(ARTIFACTS / "purchase_candidates.jsonl")
+    result["field_candidates"] = sum(
+        bool(row.get("location") and row["location"].get("location", "").startswith("field:"))
+        for row in purchase_candidates)
+    result["field_identity_labels"] = 0
+    ARTIFACTS.mkdir(parents=True, exist_ok=True)
+    (ARTIFACTS / "coverage.json").write_text(json.dumps(result, indent=2) + "\n", encoding="utf-8")
+    print(json.dumps(result, indent=2))
+    return result
 
 
 def summarize_pipeline_losses(manifest: list[dict], labels: list[dict],
@@ -519,6 +622,17 @@ def audit() -> dict:
     return result
 
 
+def relocated_cache_entry(cache: dict, path: Path, size: int, mtime_ns: int) -> dict | None:
+    """Reuse an unambiguous session/frame cache entry after moving a checkout."""
+    suffix = tuple(part.casefold() for part in path.parts[-3:])
+    matches = [value for key, value in cache.items()
+               if tuple(part.casefold() for part in key.replace('\\', '/').split('/')[-3:]) == suffix]
+    if len(matches) != 1:
+        return None
+    value = matches[0]
+    return value if value.get("size") == size and value.get("mtime_ns") == mtime_ns else None
+
+
 def prepare(seed: int | None = None) -> list[dict]:
     source_rows = []
     for session in sorted(path for path in RECORDINGS.iterdir() if path.is_dir()):
@@ -537,7 +651,7 @@ def prepare(seed: int | None = None) -> list[dict]:
         path = Path(row["path"])
         stat = path.stat()
         key = str(path)
-        cached = cache.get(key, {})
+        cached = cache.get(key) or relocated_cache_entry(cache, path, stat.st_size, stat.st_mtime_ns) or {}
         if cached.get("size") == stat.st_size and cached.get("mtime_ns") == stat.st_mtime_ns:
             digest, perceptual = cached["sha256"], int(cached["phash"])
         else:
@@ -581,18 +695,18 @@ def label() -> list[dict]:
     if not rows:
         rows = prepare()
     reader = BenchReader()
-    cached_frames = {(item.get("path"), item.get("sha256")): item
+    cached_frames = {(item.get("session_id"), item.get("match_id"), item.get("frame_id"), item.get("sha256")): item
                      for item in _load_jsonl(ARTIFACTS / "frames_labeled.jsonl")
-                     if item.get("algorithm_version") == ALGORITHM_VERSION}
+                     if item.get("algorithm_version") == ALGORITHM_VERSION and item.get("sha256")}
     raw = []
     event_cache = {}
     for row in rows:
         if row["phase"] != "deploy":
             continue
         event_cache.setdefault(row["session_id"], _read_events(Path(row["session_dir"])))
-        cached = cached_frames.get((row["path"], row.get("sha256")))
+        cached = cached_frames.get((row["session_id"], row["match_id"], row["frame_id"], row.get("sha256")))
         if cached:
-            raw.append({**cached, "split": row["split"], "selected": row["selected"]})
+            raw.append({**cached, **row})
             continue
         image = cv2.imread(row["path"])
         if image is None:
@@ -668,9 +782,12 @@ def label() -> list[dict]:
 def validate() -> dict:
     labels = _load_jsonl(ARTIFACTS / "labels.jsonl")
     embedding_labels = _load_jsonl(ARTIFACTS / "embedding_labels.jsonl")
+    purchase_labels = _load_jsonl(ARTIFACTS / "purchase_labels.jsonl")
     labels.extend(embedding_labels)
+    labels.extend(purchase_labels)
     frames = _load_jsonl(ARTIFACTS / "frames_labeled.jsonl")
     merge_embedding_labels(frames, embedding_labels)
+    merge_embedding_labels(frames, purchase_labels)
     split_groups = collections.defaultdict(set)
     for row in frames:
         split_groups[_group_key(row)].add(row["split"])
@@ -745,6 +862,7 @@ def export_dataset(min_examples: int = 12) -> dict:
     validate()
     frames = _load_jsonl(ARTIFACTS / "frames_labeled.jsonl")
     merge_embedding_labels(frames, _load_jsonl(ARTIFACTS / "embedding_labels.jsonl"))
+    merge_embedding_labels(frames, _load_jsonl(ARTIFACTS / "purchase_labels.jsonl"))
     supported = collections.Counter()
     groups = collections.defaultdict(set)
     for frame in frames:
@@ -1575,6 +1693,125 @@ def field_research() -> dict:
     return report
 
 
+def purchase_research() -> dict:
+    """Localize additions after confirmed purchases; only verified bench crops may be labeled."""
+    from core.bench_reader import BenchReader
+    from utils.ml_embeddings import (cosine_margin_match, extract_embeddings,
+                                     load_template_references, prototype_scores)
+    from utils.purchase_localization import (find_confirmed_sequences, localize_images,
+                                             promote_purchase_candidate)
+
+    config = load_config()
+    grid = json.loads((ROOT / "grid_positions.json").read_text(encoding="utf-8"))
+    cells = [cell for cell in grid if cell["name"].startswith("camp[")]
+    reader = BenchReader()
+    records, crops, record_indices = [], [], []
+    for session in sorted(path for path in RECORDINGS.iterdir() if path.is_dir()):
+        frames = assign_splits(discover_frames(session))
+        by_id = {row["frame_id"]: row for row in frames}
+        events = _read_events(session)
+        for sequence in find_confirmed_sequences(events, by_id):
+            rows = [by_id[sequence[key]] for key in ("before_frame", "after_frame", "settled_frame")]
+            images = [cv2.imread(row["path"]) for row in rows]
+            if any(image is None for image in images):
+                continue
+            observations = [reader.read(image, row["frame_id"]) for image, row in zip(images, rows)]
+            localized = localize_images(images, [[{"slot": slot.index, "occupancy": slot.occupancy}
+                                                  for slot in obs.slots] for obs in observations], cells)
+            item = {**sequence, "session_id": rows[0]["session_id"],
+                    "frames": [row["frame_id"] for row in rows],
+                    "paths": [row["path"] for row in rows], "location": localized,
+                    "status": "CONFIRMED" if sequence["status"] == "CONFIRMED" else "unlocalized"}
+            if localized and localized["location"].startswith("bench:"):
+                slot_index = int(localized["location"].split(":")[1])
+                slot = observations[2].slots[slot_index]
+                if slot.unit_box:
+                    x, y, w, h = slot.unit_box
+                    item.update({"bbox": [x, y, x + w, y + h],
+                                 "template_name": slot.unit_name,
+                                 "template_score": slot.recognition_score,
+                                 "slot": slot_index})
+                    for frame_index in (1, 2):
+                        x0, y0, x1, y1 = item["bbox"]
+                        crop = images[frame_index][y0:y1, x0:x1]
+                        if crop.size:
+                            record_indices.append((len(records), frame_index))
+                            crops.append(crop)
+            elif localized and localized["location"].startswith("field:"):
+                x0, y0, x1, y1 = localized["rect"]
+                item.update({"bbox": [x0, y0, x1, y1], "field_ownership_signal": True,
+                             "field_single_stable_addition": True})
+                for frame_index in (1, 2):
+                    crop = images[frame_index][y0:y1, x0:x1]
+                    if crop.size:
+                        record_indices.append((len(records), frame_index))
+                        crops.append(crop)
+            records.append(item)
+
+    if crops:
+        cache_dir = Path(config["embedding_cache_dir"])
+        vectors = extract_embeddings(crops, cache_dir, config["embedding_batch_size"])
+        per_record = collections.defaultdict(dict)
+        for field_mode in (False, True):
+            selected = [(i, ref) for i, ref in enumerate(record_indices)
+                        if records[ref[0]].get("location", {}).get("location", "").startswith("field:") == field_mode]
+            if not selected:
+                continue
+            references, ref_classes, _ = load_template_references(
+                [ROOT / "templates" / ("field" if field_mode else "bench")], cache_dir)
+            scores = prototype_scores(np.asarray([vectors[i] for i, _ in selected]), references, ref_classes)
+            for (_crop_index, (record_index, frame_index)), score_map in zip(selected, scores):
+                name, value, margin = cosine_margin_match(
+                    score_map, config["embedding_min_similarity"], config["embedding_min_margin"])
+                key = "after" if frame_index == 1 else "settled"
+                per_record[record_index][key] = (name, value, margin)
+        for index, evidence in per_record.items():
+            record = records[index]
+            after, settled = evidence.get("after"), evidence.get("settled")
+            if after and settled:
+                record.update({"prototype_after": after[0], "prototype_score_after": after[1],
+                               "prototype_margin_after": after[2], "prototype_settled": settled[0],
+                               "prototype_score_settled": settled[1],
+                               "prototype_margin_settled": settled[2]})
+                if promote_purchase_candidate(record, config["embedding_min_similarity"],
+                                              config["embedding_min_margin"]):
+                    record["status"] = "reliable_pseudo"
+
+    labels, field_labels = [], []
+    for row in records:
+        if row.get("status") != "reliable_pseudo":
+            continue
+        field_label = row["location"]["location"].startswith("field:")
+        label = {"session_id": row["session_id"], "match_id": row["match_id"],
+                       "frame_id": row["settled_frame"], "split": row["split"],
+                       "image": row["paths"][2], "slot": row["slot"], "bbox": row["bbox"],
+                       "class_name": row["name"], "stars": None,
+                       "source": "purchase_field_dino_temporal" if field_label else "purchase_dino_temporal",
+                       "status": "reliable_pseudo",
+                       "location_type": "field" if field_label else "bench",
+                       "score": min(row["template_score"], row["prototype_score_settled"]),
+                       "occupancy": "occupied", "action_id": row["action_id"],
+                       "frame_before": row["before_frame"], "frame_after": row["after_frame"],
+                       "evidence": ["confirmed_purchase", "single_stable_addition", "occupied_slot",
+                                    "field_ownership_signal" if field_label else "template_identity",
+                                    "template_embedding", "prototype_margin",
+                                    "same_identity_neighbor"],
+                       "algorithm_version": "purchase-dinov2-v1"}
+        (field_labels if field_label else labels).append(label)
+    ARTIFACTS.mkdir(parents=True, exist_ok=True)
+    _write_jsonl(ARTIFACTS / "purchase_candidates.jsonl", records)
+    _write_jsonl(ARTIFACTS / "purchase_labels.jsonl", labels)
+    _write_jsonl(ARTIFACTS / "purchase_field_labels.jsonl", field_labels)
+    result = {"confirmed_sequences": len(records), "localized": sum(bool(r["location"]) for r in records),
+              "bench_labels": len(labels), "field_candidates": sum(
+                  bool(r["location"] and r["location"]["location"].startswith("field:")) for r in records),
+              "field_identity_labels": len(field_labels),
+              "labels": str(ARTIFACTS / "purchase_labels.jsonl"),
+              "candidates": str(ARTIFACTS / "purchase_candidates.jsonl")}
+    (ARTIFACTS / "purchase_research.json").write_text(json.dumps(result, indent=2), encoding="utf-8")
+    return result
+
+
 def run_all(skip_train: bool = False, epochs: int = 40) -> None:
     previous_export = (json.loads((ARTIFACTS / "export.json").read_text(encoding="utf-8"))
                        if (ARTIFACTS / "export.json").exists() else None)
@@ -1584,8 +1821,10 @@ def run_all(skip_train: bool = False, epochs: int = 40) -> None:
     contact_sheets()
     embedding_research()
     field_research()
+    purchase_research()
     validate()
     current_export = export_dataset()
+    coverage()
     audit()
     if skip_train:
         return
@@ -1619,11 +1858,13 @@ def main(argv: list[str] | None = None) -> int:
     commands.add_parser("prepare")
     commands.add_parser("label")
     commands.add_parser("validate")
+    commands.add_parser("coverage")
     commands.add_parser("contact")
     embed_parser = commands.add_parser("embed")
     embed_parser.add_argument("--max-clusters", type=int, default=24)
     embed_parser.add_argument("--representatives", type=int, default=12)
     commands.add_parser("field-research")
+    commands.add_parser("purchase-research")
     train_parser = commands.add_parser("train")
     train_parser.add_argument("--epochs", type=int, default=40)
     eval_parser = commands.add_parser("evaluate")
@@ -1640,9 +1881,11 @@ def main(argv: list[str] | None = None) -> int:
     elif args.command == "prepare": prepare()
     elif args.command == "label": label()
     elif args.command == "validate": validate()
+    elif args.command == "coverage": coverage()
     elif args.command == "contact": contact_sheets()
     elif args.command == "embed": embedding_research(args.max_clusters, args.representatives)
     elif args.command == "field-research": field_research()
+    elif args.command == "purchase-research": purchase_research()
     elif args.command == "train": train(args.epochs)
     elif args.command == "evaluate": evaluate(args.weights)
     elif args.command == "improve": improve(args.max_rounds)
