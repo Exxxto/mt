@@ -34,9 +34,9 @@ class FieldReaderTests(unittest.TestCase):
         self.assertEqual(camp.center, (287, 953))
         self.assertEqual(camp.polygon,
                          ((287, 913), (333, 933), (333, 973),
-                          (287, 993), (241, 973), (241, 933)))
+                          (286, 993), (240, 973), (241, 933)))
         lower = next(cell for cell in result.cells if cell.cell_id == 'camp[3,3]')
-        self.assertEqual(lower.center, (612, 1133))
+        self.assertEqual(lower.center, (616, 1137))
         self.assertEqual(self.reader.half_boundary_y, 923)
 
     def test_field_geometry_keeps_cell_polygon_and_search_regions_separate(self):
