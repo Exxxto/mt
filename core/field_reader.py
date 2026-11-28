@@ -3,6 +3,7 @@
 from dataclasses import asdict, dataclass
 import json
 import logging
+import math
 from pathlib import Path
 import time
 
@@ -31,6 +32,8 @@ class FieldCell:
     detected_model_bounds: tuple[int, int, int, int] | None = None
     ground_point: tuple[int, int] | None = None
     assignment_point: tuple[int, int] | None = None
+    cell_index: int = -1
+    legacy_cell_id: str | None = None
 
 
 @dataclass(frozen=True)
@@ -54,6 +57,9 @@ class FieldReader:
         self.geometry = self._load_geometry()
         self.half_boundary_y = self.geometry.get('half_boundary_y')
         self.cells = self._load_cells(grid_path, self.geometry)
+        self.cell_indices = {cell['name']: cell['id'] for cell in self.geometry.get('cells', [])}
+        self.legacy_cell_ids = {cell['name']: cell.get('legacy_cell_id')
+                                for cell in self.geometry.get('cells', [])}
         self.polygons = self._cell_polygons(self.cells, self.geometry)
         # Legacy health-bar anchor lookup only; calibrated cell geometry lives
         # in field_geometry.json and never derives from these ROI centers.
@@ -93,20 +99,35 @@ class FieldReader:
         if geometry.get('resolution') != [900, 1600]:
             return {}
         cells = geometry.get('cells')
-        if not isinstance(cells, list) or len(cells) != 18:
+        if (not isinstance(cells, list) or len(cells) != 20
+                or geometry.get('cell_count') != 20):
             return {}
         valid = []
-        for cell in cells:
-            if not isinstance(cell, dict) or not str(cell.get('name', '')).startswith('camp['):
+        names, legacy_names = set(), set()
+        for index, cell in enumerate(cells):
+            if (not isinstance(cell, dict) or cell.get('id') != index
+                    or cell.get('row') != index // 5 or cell.get('column') != index % 5
+                    or cell.get('name') != f'camp[{index // 5},{index % 5}]'):
                 return {}
+            legacy_name = cell.get('legacy_cell_id')
+            if legacy_name is not None:
+                if (not isinstance(legacy_name, str) or not legacy_name.startswith('camp[')
+                        or legacy_name in legacy_names):
+                    return {}
+                legacy_names.add(legacy_name)
             center, vertices = cell.get('center'), cell.get('vertices')
             if (not isinstance(center, list) or len(center) != 2
-                    or any(not isinstance(value, int) for value in center)
+                    or any(not isinstance(value, (int, float)) or not math.isfinite(value)
+                           for value in center)
                     or not isinstance(vertices, list) or len(vertices) != 6
                     or any(not isinstance(point, list) or len(point) != 2
-                           or any(not isinstance(value, (int, float)) for value in point)
+                           or any(not isinstance(value, (int, float)) or not math.isfinite(value)
+                                  for value in point)
                            for point in vertices)):
                 return {}
+            if cell['name'] in names:
+                return {}
+            names.add(cell['name'])
             valid.append(cell)
         geometry['cells'] = valid
         return geometry
@@ -116,30 +137,38 @@ class FieldReader:
         try:
             rows = json.loads(Path(path).read_text(encoding='utf-8-sig'))
         except (OSError, ValueError, TypeError):
-            return []
-        measured = {cell['name']: tuple(cell['center'])
-                    for cell in geometry.get('cells', [])}
+            rows = []
+        legacy_rows = {row.get('name'): row for row in rows
+                       if isinstance(row, dict) and isinstance(row.get('name'), str)}
         cells = []
-        for row in rows if isinstance(rows, list) else []:
-            if not isinstance(row, dict) or not str(row.get('name', '')).startswith('camp['):
-                continue
-            if row['name'] not in measured:
-                continue
-            rect = row.get('rect')
+        for cell in geometry.get('cells', []):
+            name = cell['name']
+            center = tuple(round(value) for value in cell['center'])
+            row = legacy_rows.get(cell.get('legacy_cell_id'))
+            rect = row.get('rect') if row else None
             if (not isinstance(rect, list) or len(rect) != 4
                     or any(not isinstance(n, int) for n in rect)):
-                continue
+                vertices = cell['vertices']
+                rect = [math.floor(min(point[0] for point in vertices)),
+                        math.floor(min(point[1] for point in vertices)),
+                        math.ceil(max(point[0] for point in vertices)) + 1,
+                        math.ceil(max(point[1] for point in vertices)) + 1]
             x0, y0, x1, y1 = rect
             if not (0 <= x0 < x1 <= 900 and 0 <= y0 < y1 <= 1600):
-                continue
-            cells.append((row['name'], measured[row['name']], tuple(rect)))
+                vertices = cell['vertices']
+                x0, y0 = math.floor(min(point[0] for point in vertices)), math.floor(min(point[1] for point in vertices))
+                x1, y1 = math.ceil(max(point[0] for point in vertices)) + 1, math.ceil(max(point[1] for point in vertices)) + 1
+                rect = [x0, y0, x1, y1]
+            cells.append((name, center, tuple(rect)))
         return cells
 
     def _unknown(self, reason, match_id, round_index, frame_id, phase, started):
         cells = [FieldCell(name, center, bounds, unknown_reason=reason,
                            polygon=self.polygons.get(name, ()),
                            model_search_bounds=self._search_bounds(center, (1600, 900), 90, 60, 70),
-                           health_bar_search_bounds=self._search_bounds(center, (1600, 900), 100, 10, 60))
+                           health_bar_search_bounds=self._search_bounds(center, (1600, 900), 100, 10, 60),
+                           cell_index=self.cell_indices.get(name, -1),
+                           legacy_cell_id=self.legacy_cell_ids.get(name))
                  for name, center, bounds in self.cells]
         return FieldObservation(cells, 0, 0, len(cells),
                                (time.perf_counter() - started) * 1000,
@@ -188,8 +217,8 @@ class FieldReader:
             y1 = max(point[1] for point in polygon)
         ox, oy = origin
         y_inset = 4 if polygon else 24
-        ix0, iy0 = max(0, x0 + 8 - ox), max(0, y0 + y_inset - oy)
-        ix1, iy1 = min(hsv.shape[1], x1 - 8 - ox), min(hsv.shape[0], y1 - oy)
+        ix0, iy0 = max(0, math.floor(x0 + 8 - ox)), max(0, math.floor(y0 + y_inset - oy))
+        ix1, iy1 = min(hsv.shape[1], math.ceil(x1 - 8 - ox)), min(hsv.shape[0], math.ceil(y1 - oy))
         interior = hsv[iy0:iy1, ix0:ix1]
         if not interior.size:
             return None
@@ -292,13 +321,13 @@ class FieldReader:
                          'unit_name': None, 'stars': None, 'method': None,
                          'confidence': 0.0, 'unknown_reason': 'no_clear_visual_evidence'}
                   for name, _, _ in self.cells}
-        x0 = min(min(bounds[0], min(point[0] for point in self.polygons[name]))
-                 for name, _, bounds in self.cells)
-        y0 = min(bounds[1] for _, _, bounds in self.cells)
-        x1 = max(max(bounds[2], max(point[0] for point in self.polygons[name]))
-                 for name, _, bounds in self.cells)
-        y1 = max(max(bounds[3], max(point[1] for point in self.polygons[name]))
-                 for name, _, bounds in self.cells)
+        x0 = math.floor(min(min(bounds[0], min(point[0] for point in self.polygons[name]))
+                            for name, _, bounds in self.cells))
+        y0 = math.floor(min(bounds[1] for _, _, bounds in self.cells))
+        x1 = math.ceil(max(max(bounds[2], max(point[0] for point in self.polygons[name]))
+                           for name, _, bounds in self.cells))
+        y1 = math.ceil(max(max(bounds[3], max(point[1] for point in self.polygons[name]))
+                           for name, _, bounds in self.cells))
         hsv = cv2.cvtColor(frame[y0:y1, x0:x1], cv2.COLOR_BGR2HSV)
         bar_x0 = min(bounds[0] for _, _, bounds in self.cells)
         bar_y0 = min(bounds[1] for _, _, bounds in self.cells)
@@ -398,7 +427,9 @@ class FieldReader:
                            ground_point=(occupied[name][4] if name in occupied else
                                          unresolved[name][3] if name in unresolved else None),
                            assignment_point=(occupied[name][5] if name in occupied else
-                                             unresolved[name][4] if name in unresolved else None))
+                                             unresolved[name][4] if name in unresolved else None),
+                           cell_index=self.cell_indices.get(name, -1),
+                           legacy_cell_id=self.legacy_cell_ids.get(name))
                  for name, center, bounds in self.cells]
         return FieldObservation(cells,
                                sum(cell.occupancy == 'occupied' for cell in cells),

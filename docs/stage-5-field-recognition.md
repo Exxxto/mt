@@ -1,5 +1,21 @@
 # Stage 5: Observational battlefield recognition
 
+## Approved final geometry
+
+The Stage 5 experiment was approved with 20 cells. `config/field_geometry.json`
+now stores its exact floating-point centers and vertices as four row-major rows
+of five, with numeric IDs 0–19 and no A/B labels. The two new cells are the
+leftmost cells in rows 1 and 3. The previous 18 field-search rectangles are
+mapped to the new cells by row and horizontal screen position; the two new
+cells use polygon bounds for field-reader search ROIs. `grid_positions.json`
+and its action coordinates are unchanged. Historical diagnostics retain their
+old `cell_id` strings; new observations also carry `cell_index` and an explicit
+`legacy_cell_id` where one exists.
+
+The section below records the earlier 18-cell calibration and its visual
+evaluation. Its old overlays and holdout results remain historical artifacts;
+they are not the active field geometry.
+
 ## Scope
 
 `core/field_reader.py` reads the player's 18 camp cells from an existing 900×1600 screenshot. It is enabled only with `--observe-field`, which also enables diagnostics. The observer records `field_observation` events and does not pass observations to `RunState`, `GameLogic`, `DeployPlanner`, or strategy code. It reuses the screenshot already held by the main loop. The fixed action coordinates in `grid_positions.json` are unchanged.

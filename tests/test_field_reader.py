@@ -25,19 +25,38 @@ class FieldReaderTests(unittest.TestCase):
     def green_field():
         return np.full((1600, 900, 3), (30, 150, 45), dtype=np.uint8)
 
-    def test_geometry_uses_eighteen_unique_camp_cells(self):
+    def test_geometry_uses_twenty_unique_row_major_camp_cells(self):
         result = self.reader.read(self.green_field(), phase='deploy')
-        self.assertEqual(len(result.cells), 18)
-        self.assertEqual(len({cell.cell_id for cell in result.cells}), 18)
-        camp = next(cell for cell in result.cells if cell.cell_id == 'camp[0,0]')
+        self.assertEqual(len(result.cells), 20)
+        self.assertEqual(len({cell.cell_id for cell in result.cells}), 20)
+        self.assertEqual([cell.cell_index for cell in result.cells], list(range(20)))
+        self.assertEqual([cell.cell_id for cell in result.cells[:5]],
+                         [f'camp[0,{column}]' for column in range(5)])
+        self.assertEqual([cell.cell_id for cell in result.cells[5:10]],
+                         [f'camp[1,{column}]' for column in range(5)])
+        camp = next(cell for cell in result.cells if cell.cell_index == 0)
         self.assertEqual(camp.bounds, (244, 844, 328, 922))
-        self.assertEqual(camp.center, (287, 953))
+        self.assertEqual(camp.center, (285, 953))
         self.assertEqual(camp.polygon,
-                         ((287, 913), (333, 933), (333, 973),
-                          (286, 993), (240, 973), (241, 933)))
-        lower = next(cell for cell in result.cells if cell.cell_id == 'camp[3,3]')
-        self.assertEqual(lower.center, (616, 1137))
+                         ((285.61, 912.0), (332.39, 932.49), (331.99, 973.39),
+                          (284.45, 993.91), (237.37, 973.23), (238.14, 932.23)))
+        lower = next(cell for cell in result.cells if cell.cell_index == 19)
+        self.assertEqual(lower.center, (616, 1140))
         self.assertEqual(self.reader.half_boundary_y, 923)
+        self.assertEqual(self.reader.geometry['cells'][0]['center'], [285.03, 952.79])
+        self.assertEqual(self.reader.geometry['cells'][19]['vertices'][5], [568.53, 1118.72])
+
+    def test_old_eighteen_rois_map_by_screen_position_and_new_left_cells_get_unique_rois(self):
+        result = self.reader.read(self.green_field(), phase='deploy')
+        cells = {cell.cell_index: cell for cell in result.cells}
+        self.assertEqual(cells[6].legacy_cell_id, 'camp[1,0]')
+        self.assertEqual(cells[9].legacy_cell_id, 'camp[1,3]')
+        self.assertEqual(cells[6].cell_id, 'camp[1,1]')
+        self.assertIsNone(cells[5].legacy_cell_id)
+        self.assertEqual(cells[5].bounds, (188, 973, 286, 1058))
+        self.assertIsNone(cells[15].legacy_cell_id)
+        self.assertEqual(cells[15].bounds, (185, 1098, 284, 1185))
+        self.assertEqual(len({cell.bounds for cell in result.cells}), 20)
 
     def test_field_geometry_keeps_cell_polygon_and_search_regions_separate(self):
         result = self.reader.read(self.green_field(), phase='deploy')
@@ -50,7 +69,7 @@ class FieldReaderTests(unittest.TestCase):
 
     def test_point_on_shared_cell_edge_is_ambiguous(self):
         # Midpoint of camp[0,0] and camp[0,1], which lies on their bisector.
-        self.assertIsNone(self.reader._cell_at_point((333, 953)))
+        self.assertIsNone(self.reader._cell_at_point((332.19, 952.94)))
 
     def test_ground_anchor_uses_visible_model_footprint_below_health_bar(self):
         frame = self.green_field()
@@ -106,7 +125,7 @@ class FieldReaderTests(unittest.TestCase):
 
     def test_green_empty_field_marks_cells_empty(self):
         result = self.reader.read(self.green_field(), phase='deploy')
-        self.assertEqual(result.empty_count, 18)
+        self.assertEqual(result.empty_count, 20)
         self.assertEqual(result.occupied_count, 0)
         self.assertEqual(result.unknown_count, 0)
 
@@ -120,7 +139,7 @@ class FieldReaderTests(unittest.TestCase):
         self.assertEqual(cells['camp[0,2]'].occupancy, 'occupied')
         self.assertEqual(cells['camp[0,2]'].ownership, 'own')
         self.assertEqual(result.occupied_count, 1)
-        self.assertEqual(result.empty_count, 17)
+        self.assertEqual(result.empty_count, 19)
 
     def test_one_wide_bar_is_not_counted_in_two_cells(self):
         frame = self.green_field()
@@ -140,7 +159,7 @@ class FieldReaderTests(unittest.TestCase):
 
     def test_invalid_frame_returns_unknown_cells(self):
         result = self.reader.read(np.zeros((10, 10, 3), dtype=np.uint8), phase='deploy')
-        self.assertEqual(result.unknown_count, 18)
+        self.assertEqual(result.unknown_count, 20)
         self.assertTrue(all(cell.unknown_reason for cell in result.cells))
 
     def test_identity_and_stars_remain_unknown_without_visual_proof(self):
@@ -186,7 +205,7 @@ class FieldObserverTests(unittest.TestCase):
         self.assertEqual(event.kwargs['round_index'], 2)
         self.assertEqual(event.kwargs['phase'], 'deploy')
         self.assertEqual(event.kwargs['frame_id'], 19)
-        self.assertEqual(event.kwargs['data']['empty_count'], 18)
+        self.assertEqual(event.kwargs['data']['empty_count'], 20)
         self.assertEqual(result.frame_id, 19)
         diagnostics.record_frame.assert_not_called()
 
