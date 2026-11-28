@@ -33,15 +33,15 @@ The CLI metadata records `observe_state: true`. Existing field and bench observe
 
 Unit coverage includes stable identities and duplicate names, unknown/conflicting evidence, temporary recognition loss, movement and battle separation, match/round boundaries, purchase reconciliation, event deduplication, same-frame observation, stale handling, CLI setup, and wiring to the existing board reader and planner.
 
-An offline replay used the actual `BoardReader`, `FieldReader`, and `BenchReader` on representative saved deploy/battle frames. For each match and phase, it processed the first and last recorded phase frame, and replayed recorded action-verification results in event order. Three recordings covered 39 matches and 4,202 eligible phase frames; 152 representative frames were decoded and observed, with no missing frame files and no observer exceptions.
+An offline replay used the actual `BoardReader`, `FieldReader`, and `BenchReader` on every recorded deploy/battle frame for one complete match from each of three recordings. It replayed the selected match's action-verification results in event order. Across the three matches, 379/379 eligible frames were decoded and observed, covering 14 rounds, with no missing frame files or observer exceptions. The readers reported visual conflicts in some frames; those were retained as state conflicts rather than treated as replay errors.
 
-| Recording | Matches | Eligible phase frames | Replayed frames | Missing |
-| --- | ---: | ---: | ---: | ---: |
-| `2026-11-28_11-46-39_session-ee2e7d0d72b64813a96ff3cb739fe332` | 10 | 912 | 36 | 0 |
-| `2026-11-28_15-49-30_session-3660ad26435142bc81bbe2dfd3f7a691` | 8 | 1,140 | 32 | 0 |
-| `2026-11-28_16-52-01_session-2729b69967cb467f8808bfbb69b31b06` | 21 | 2,150 | 84 | 0 |
+| Recording | Match | Rounds | Eligible phase frames | Replayed frames | Missing |
+| --- | --- | ---: | ---: | ---: | ---: |
+| `2026-11-28_11-46-39_session-ee2e7d0d72b64813a96ff3cb739fe332` | `match-001` | 4 | 106 | 106 | 0 |
+| `2026-11-28_15-49-30_session-3660ad26435142bc81bbe2dfd3f7a691` | `match-001` | 6 | 172 | 172 | 0 |
+| `2026-11-28_16-52-01_session-2729b69967cb467f8808bfbb69b31b06` | `match-001` | 4 | 101 | 101 | 0 |
 
-The replay sampled boundary frames from each match/phase rather than processing every saved frame. Unit tests provide the exhaustive transition and reconciliation coverage.
+Each table row is a complete recorded match. Unit tests provide additional transition and reconciliation coverage across cases not present in those matches.
 
 Known limits: unit-star recognition is not currently available in the field/bench readers, so stars generally remain unknown; `unit_limit` is reported as `null` because no limit detector exists; field/bench visual identity depends on the configured local templates. These limits preserve uncertainty rather than fabricating values.
 
