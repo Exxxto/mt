@@ -231,6 +231,46 @@ class MLPipelineTests(unittest.TestCase):
         self.assertIsNone(merged[0]["slots"][1]["class_name"])
         self.assertIsNone(merged[1]["slots"][0]["class_name"])
 
+    def test_visual_labels_override_only_the_reviewed_object_and_keep_source(self):
+        from utils.ml_pipeline import merge_visual_labels
+
+        frames = [{"session_id": "s", "match_id": "match-001", "frame_id": 10,
+                   "split": "train", "slots": [
+                       {"slot": 0, "occupancy": "occupied", "status": "reliable_pseudo",
+                        "class_name": "bomber", "bbox": [100, 200, 150, 280]},
+                       {"slot": 1, "occupancy": "occupied", "status": "preliminary",
+                        "class_name": None, "bbox": None},
+                   ]}]
+        labels = [{"session_id": "s", "match_id": "match-001", "frame_id": 10,
+                   "slot": 0, "class_name": "giant_skeleton", "bbox": [100, 180, 160, 290],
+                   "occupancy": "occupied", "stars": None, "split": "train",
+                   "status": "visual_verified", "source": "codex_visual_review",
+                   "evidence": ["visual_identity", "visual_bbox"]}]
+
+        merged = merge_visual_labels(frames, labels)
+
+        self.assertEqual(merged[0]["slots"][0]["class_name"], "giant_skeleton")
+        self.assertEqual(merged[0]["slots"][0]["status"], "visual_verified")
+        self.assertEqual(merged[0]["slots"][0]["source"], "codex_visual_review")
+        self.assertIsNone(merged[0]["slots"][1]["class_name"])
+
+    def test_visual_labels_never_enter_fixed_test_matches(self):
+        from utils.ml_pipeline import merge_visual_labels
+
+        frames = [{"session_id": "s", "match_id": "match-006", "frame_id": 10,
+                   "split": "test", "slots": [
+                       {"slot": 0, "occupancy": "occupied", "status": "preliminary",
+                        "class_name": None, "bbox": [100, 200, 150, 280]},
+                   ]}]
+        labels = [{"session_id": "s", "match_id": "match-006", "frame_id": 10,
+                   "slot": 0, "class_name": "giant_skeleton", "bbox": [100, 180, 160, 290],
+                   "occupancy": "occupied", "split": "test", "status": "visual_verified",
+                   "source": "codex_visual_review", "evidence": ["visual_identity"]}]
+
+        merged = merge_visual_labels(frames, labels, fixed_test_groups={"s/match-006"})
+
+        self.assertIsNone(merged[0]["slots"][0]["class_name"])
+
     def test_cached_labeled_frames_still_load_session_events(self):
         from utils import ml_pipeline
 
@@ -446,6 +486,13 @@ class MLPipelineTests(unittest.TestCase):
         self.assertEqual(training_action(None, "abc", 40, has_best=False, has_last=True), "resume")
         self.assertEqual(training_action(changed, "abc", 40, has_best=True, has_last=True), "new_from_best")
         self.assertEqual(training_action(None, "abc", 40, has_best=False, has_last=False), "fresh")
+
+    def test_fresh_training_does_not_start_from_the_previous_candidate(self):
+        from utils.ml_pipeline import starting_weights_for_training
+
+        self.assertIsNone(starting_weights_for_training("old-best.pt", fresh=True))
+        self.assertEqual(starting_weights_for_training("old-best.pt", fresh=False),
+                         "old-best.pt")
 
     def test_pipeline_import_does_not_load_or_mutate_game_bot(self):
         script = "import sys; import utils.ml_pipeline; assert 'bot' not in sys.modules"

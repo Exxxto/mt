@@ -27,6 +27,9 @@ FIXED_TEST_MATCHES = {
     "session-ee2e7d0d72b64813a96ff3cb739fe332/match-006",
     "session-ee2e7d0d72b64813a96ff3cb739fe332/match-009",
     "session-ee2e7d0d72b64813a96ff3cb739fe332/match-010",
+    # Selected before visually labeling the latest session; held out as whole matches.
+    "session-2729b69967cb467f8808bfbb69b31b06/match-015",
+    "session-2729b69967cb467f8808bfbb69b31b06/match-019",
 }
 
 
@@ -72,6 +75,10 @@ def training_action(previous: dict | None, dataset_hash: str, epochs: int,
     if has_last:
         return "resume"
     return "fresh"
+
+
+def starting_weights_for_training(previous_best: str | None, fresh: bool = False) -> str | None:
+    return None if fresh else previous_best
 
 
 def should_train_for_data_gain(current: dict, previous: dict | None,
@@ -441,6 +448,7 @@ def coverage() -> dict:
     labels = _load_jsonl(ARTIFACTS / "labels.jsonl")
     labels += _load_jsonl(ARTIFACTS / "embedding_labels.jsonl")
     labels += _load_jsonl(ARTIFACTS / "purchase_labels.jsonl")
+    labels += _load_jsonl(ROOT / "tests" / "fixtures" / "bench_stage4_visual_labels.jsonl")
     field_labels = _load_jsonl(ARTIFACTS / "purchase_field_labels.jsonl")
     paths = {}
     if RECORDINGS.is_dir():
@@ -451,7 +459,10 @@ def coverage() -> dict:
     hashes = {}
     last_frame_key, image = None, None
     for label in labels:
-        if label.get("split") not in {"train", "validation"} or not is_reliable_label(label, 900, 1600):
+        if (label.get("split") not in {"train", "validation"}
+                or not (is_reliable_label(label, 900, 1600)
+                        or (label.get("status") == "visual_verified"
+                            and label.get("source") == "codex_visual_review"))):
             continue
         frame_key = (label["session_id"], label["match_id"], label["frame_id"])
         if frame_key not in paths:
@@ -612,6 +623,33 @@ def merge_embedding_labels(frames: list[dict], labels: list[dict],
     return frames
 
 
+def merge_visual_labels(frames: list[dict], labels: list[dict],
+                        fixed_test_groups: set[str] | None = None) -> list[dict]:
+    """Apply exact-object visual reviews after model-generated labels."""
+    fixed_test_groups = fixed_test_groups or FIXED_TEST_MATCHES
+    by_slot = {(row["session_id"], row["match_id"], row["frame_id"], row["slot"]): row
+               for row in labels if row.get("status") == "visual_verified"
+               and row.get("source") == "codex_visual_review"
+               and row.get("occupancy") == "occupied"
+               and row.get("class_name") and isinstance(row.get("bbox"), list)
+               and len(row["bbox"]) == 4}
+    for frame in frames:
+        group = _group_key(frame)
+        if frame.get("split") not in {"train", "validation"} or group in fixed_test_groups:
+            continue
+        for slot in frame.get("slots", []):
+            label = by_slot.get((frame["session_id"], frame["match_id"],
+                                 frame["frame_id"], slot["slot"]))
+            if not label:
+                continue
+            slot.update({"occupancy": "occupied", "class_name": label["class_name"],
+                         "bbox": label["bbox"], "status": "visual_verified",
+                         "source": label["source"], "stars": label.get("stars"),
+                         "evidence": label.get("evidence", ["visual_identity", "visual_bbox"]),
+                         "algorithm_version": "codex-visual-review-v1"})
+    return frames
+
+
 def _hamming(left: int, right: int) -> int:
     return (left ^ right).bit_count()
 
@@ -706,6 +744,9 @@ def prepare(seed: int | None = None) -> list[dict]:
         for label in _load_jsonl(ARTIFACTS / filename):
             if label.get("status") == "reliable_pseudo" and label.get("class_name"):
                 group_classes[_group_key(label)].add(label["class_name"])
+    for label in _load_jsonl(ROOT / "tests" / "fixtures" / "bench_stage4_visual_labels.jsonl"):
+        if label.get("class_name") and label.get("split") in {"train", "validation"}:
+            group_classes[_group_key(label)].add(label["class_name"])
     for frame in _load_jsonl(ARTIFACTS / "frames_labeled.jsonl"):
         for slot in frame.get("slots", []):
             if slot.get("status") == "reliable_pseudo" and slot.get("class_name"):
@@ -862,6 +903,9 @@ def validate() -> dict:
     frames = _load_jsonl(ARTIFACTS / "frames_labeled.jsonl")
     merge_embedding_labels(frames, embedding_labels)
     merge_embedding_labels(frames, purchase_labels)
+    visual_labels = _load_jsonl(ROOT / "tests" / "fixtures" / "bench_stage4_visual_labels.jsonl")
+    labels.extend(visual_labels)
+    merge_visual_labels(frames, visual_labels)
     split_groups = collections.defaultdict(set)
     for row in frames:
         split_groups[_group_key(row)].add(row["split"])
@@ -871,7 +915,8 @@ def validate() -> dict:
     partial = sum(
         0 < sum(slot["occupancy"] == "occupied" for slot in row["slots"])
         and any(slot["occupancy"] == "unknown"
-                or (slot["occupancy"] == "occupied" and slot["status"] != "reliable_pseudo")
+                or (slot["occupancy"] == "occupied" and slot["status"]
+                    not in {"reliable_pseudo", "visual_verified"})
                 for slot in row["slots"])
         for row in frames)
     result = {"valid": not leaks and not invalid, "match_split_leaks": leaks,
@@ -937,13 +982,15 @@ def export_dataset(min_examples: int = 12) -> dict:
     frames = _load_jsonl(ARTIFACTS / "frames_labeled.jsonl")
     merge_embedding_labels(frames, _load_jsonl(ARTIFACTS / "embedding_labels.jsonl"))
     merge_embedding_labels(frames, _load_jsonl(ARTIFACTS / "purchase_labels.jsonl"))
+    visual_labels = _load_jsonl(ROOT / "tests" / "fixtures" / "bench_stage4_visual_labels.jsonl")
+    merge_visual_labels(frames, visual_labels)
     supported = collections.Counter()
     groups = collections.defaultdict(set)
     for frame in frames:
         if frame["split"] != "train" or not frame["selected"]:
             continue
         for slot in frame["slots"]:
-            if slot["status"] == "reliable_pseudo":
+            if slot["status"] in {"reliable_pseudo", "visual_verified"}:
                 supported[slot["class_name"]] += 1
                 groups[slot["class_name"]].add(_group_key(frame))
     classes = sorted(name for name, count in supported.items()
@@ -980,7 +1027,7 @@ def export_dataset(min_examples: int = 12) -> dict:
                 continue
             is_positive = slot["occupancy"] == "occupied"
             if is_positive:
-                if slot["status"] != "reliable_pseudo" or not slot["bbox"]:
+                if slot["status"] not in {"reliable_pseudo", "visual_verified"} or not slot["bbox"]:
                     skipped["unlabeled_occupied"] += 1
                     continue
                 if slot["class_name"] not in class_to_id:
@@ -1038,7 +1085,9 @@ def export_dataset(min_examples: int = 12) -> dict:
                              "match_id": frame["match_id"], "frame_id": frame["frame_id"],
                              "slot": slot["slot"], "split": split,
                              "objects": 1 if line else 0,
-                             "class_name": slot["class_name"] if line else None})
+                             "class_name": slot["class_name"] if line else None,
+                             "label_source": slot.get("source", "bench_reader") if line else None,
+                             "label_status": slot.get("status") if line else None})
     final_counts = collections.defaultdict(lambda: collections.Counter())
     final_groups = collections.defaultdict(set)
     for item in rows_out:
@@ -1136,7 +1185,7 @@ def _torch_gpu_smoke() -> tuple:
                    "peak_allocated_bytes": torch.cuda.max_memory_allocated()}
 
 
-def train(epochs: int | None = None, resume: bool = True) -> dict:
+def train(epochs: int | None = None, resume: bool = True, fresh: bool = False) -> dict:
     config = load_config()
     epochs = config["epochs"] if epochs is None else epochs
     export = json.loads((ARTIFACTS / "export.json").read_text(encoding="utf-8"))
@@ -1162,7 +1211,7 @@ def train(epochs: int | None = None, resume: bool = True) -> dict:
                        if summary_path.exists() else None)
     pending = json.loads(pending_path.read_text(encoding="utf-8")) if pending_path.exists() else None
     training_fingerprint = hashlib.sha256(
-        (dataset_hash + json.dumps({**config, "epochs": epochs}, sort_keys=True)).encode()
+        (dataset_hash + json.dumps({**config, "epochs": epochs, "fresh": fresh}, sort_keys=True)).encode()
     ).hexdigest()
     prior_candidate_weights = resolve_artifact_path(
         prior_candidate.get("best_weights")) if prior_candidate else None
@@ -1179,6 +1228,7 @@ def train(epochs: int | None = None, resume: bool = True) -> dict:
         can_resume = last.exists()
         starting_weights = (resolve_artifact_path(previous.get("best_weights"))
                             if previous and previous.get("best_weights") else None)
+        starting_weights = starting_weights_for_training(starting_weights, fresh)
     else:
         prior_iteration = max((previous or {}).get("iteration", 0),
                               (prior_candidate or {}).get("iteration", 0))
@@ -1197,6 +1247,7 @@ def train(epochs: int | None = None, resume: bool = True) -> dict:
         can_resume = action == "resume" and resume and last.exists()
         starting_weights = (resolve_artifact_path(previous.get("best_weights"))
                             if previous and previous.get("best_weights") else None)
+        starting_weights = starting_weights_for_training(starting_weights, fresh)
         pending = {"iteration": version, "run_name": run_name,
                    "dataset_sha256": dataset_hash, "training_fingerprint": training_fingerprint,
                    "epochs_requested": epochs}
@@ -1999,6 +2050,8 @@ def main(argv: list[str] | None = None) -> int:
     commands.add_parser("purchase-research")
     train_parser = commands.add_parser("train")
     train_parser.add_argument("--epochs", type=int, default=40)
+    train_parser.add_argument("--fresh", action="store_true",
+                              help="initialize from pretrained weights instead of the previous candidate")
     eval_parser = commands.add_parser("evaluate")
     eval_parser.add_argument("--weights", type=Path)
     improve_parser = commands.add_parser("improve")
@@ -2018,7 +2071,7 @@ def main(argv: list[str] | None = None) -> int:
     elif args.command == "embed": embedding_research(args.max_clusters, args.representatives)
     elif args.command == "field-research": field_research()
     elif args.command == "purchase-research": purchase_research()
-    elif args.command == "train": train(args.epochs)
+    elif args.command == "train": train(args.epochs, fresh=args.fresh)
     elif args.command == "evaluate": evaluate(args.weights)
     elif args.command == "improve": improve(args.max_rounds)
     elif args.command == "observe": observe(args.weights)

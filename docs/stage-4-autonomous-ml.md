@@ -7,17 +7,17 @@ labels, so those remain outside the trained model.
 
 ## Local data audit
 
-The audit found 1,353 saved PNGs in seven recording sessions. Five sessions have
-images; two contain only screenshot errors. There are 16 recorded matches. Of the
-PNGs, 1,344 join to explicit `frame_seen` events with a recognized phase: 647
-deployment frames and 697 battle frames. The highlighted session has 914 PNGs,
-10 matches, and 912 joined game frames; two saved images lack a usable phase/frame
-join and are excluded from dataset preparation. Source recordings are not changed.
+The current audit finds 4,645 saved PNGs across 45 registered matches. The latest
+session has 2,151 PNGs and 21 matches; one saved image lacks a usable phase/frame
+join and is excluded from dataset preparation. Source recordings are not changed.
 
 The repository has 20 bench template classes and no verified labels for stars.
-The existing visual holdout contains 53 frames from matches 006, 009, and 010,
-with 61 occupied slots. Those three whole matches are reserved for evaluation.
-They are never exported to train or validation.
+The historical holdout remains 53 frames from matches 006, 009, and 010, with 61
+occupied slots. A separate visual holdout uses matches 015 and 019 from the latest
+session. Its object annotations live in `tests/fixtures/bench_stage4_visual_holdout.jsonl`;
+both complete matches are excluded from train and validation. Visually checked
+training labels are stored separately in `tests/fixtures/bench_stage4_visual_labels.jsonl`
+and retain their `codex_visual_review` source in dataset provenance.
 
 ## Labeling and dataset rules
 
@@ -61,10 +61,11 @@ train objects, two validation objects, or two train matches are excluded from th
 exported class set. Training is skipped unless all exported classes have at least
 two validation objects and the dataset
 has gained a new eligible class or 25 train objects since the last export.
-Any future run writes `training_candidate.json` and evaluates it separately; the
-existing `training.json` best-model pointer is preserved. The historical holdout
-is a research benchmark and cannot promote a candidate. Promotion requires
-independent confirmation on future recorded matches.
+Any run writes `training_candidate.json` and evaluates it separately; the existing
+`training.json` best-model pointer is preserved. Use `train --fresh` when the new
+visual holdout may have been seen by an earlier candidate; this initializes from
+the existing YOLO26n pretrained checkpoint rather than the previous model. Neither
+holdout promotes a candidate automatically.
 
 `embed` writes prototype candidates and deterministic cluster contact sheets to
 the ignored local artifacts directory. Cluster names are not assigned
