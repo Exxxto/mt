@@ -33,6 +33,62 @@ class FieldReaderTests(unittest.TestCase):
         self.assertEqual(camp.bounds, (244, 844, 328, 922))
         self.assertEqual(camp.center, (286, 883))
 
+    def test_field_geometry_keeps_cell_polygon_and_search_regions_separate(self):
+        result = self.reader.read(self.green_field(), phase='deploy')
+        cell = next(cell for cell in result.cells if cell.cell_id == 'camp[1,1]')
+        self.assertEqual(len(cell.polygon), 6)
+        self.assertNotEqual(cell.model_search_bounds, cell.health_bar_search_bounds)
+        self.assertNotEqual(cell.polygon, cell.model_search_bounds)
+        self.assertEqual(cv2.pointPolygonTest(
+            np.asarray(cell.polygon, dtype=np.float32), cell.center, False), 1.0)
+
+    def test_point_on_shared_cell_edge_is_ambiguous(self):
+        # Midpoint of camp[0,0] and camp[0,1], which lies on their bisector.
+        self.assertIsNone(self.reader._cell_at_point((331, 884.5)))
+
+    def test_ground_anchor_uses_visible_model_footprint_below_health_bar(self):
+        frame = self.green_field()
+        cv2.rectangle(frame, (440, 853), (500, 864), (255, 130, 20), -1)
+        cv2.rectangle(frame, (455, 878), (485, 914), (80, 90, 130), -1)
+        point, bounds = self.reader._model_ground_point(frame, (440, 853, 501, 865))
+        self.assertEqual(point, (470, 915))
+        self.assertEqual(bounds, (455, 878, 486, 915))
+
+    def test_ground_anchor_handles_small_medium_large_and_flying_models(self):
+        cases = {
+            'small': [((465, 878), (475, 890))],
+            'medium': [((455, 878), (485, 914))],
+            'large': [((450, 875), (490, 940))],
+            'flying': [((465, 878), (475, 896)), ((460, 917), (480, 923))],
+        }
+        expected_y = {'small': 891, 'medium': 915, 'large': 941, 'flying': 924}
+        for kind, boxes in cases.items():
+            with self.subTest(kind=kind):
+                frame = self.green_field()
+                cv2.rectangle(frame, (440, 853), (500, 864), (255, 130, 20), -1)
+                for top_left, bottom_right in boxes:
+                    cv2.rectangle(frame, top_left, bottom_right, (80, 90, 130), -1)
+                point, _ = self.reader._model_ground_point(frame, (440, 853, 501, 865))
+                self.assertEqual(point, (470, expected_y[kind]))
+
+    def test_distant_model_box_does_not_override_health_bar_cell(self):
+        frame = self.green_field()
+        cv2.rectangle(frame, (256, 853), (316, 864), (255, 130, 20), -1)
+        cv2.rectangle(frame, (270, 878), (302, 948), (80, 90, 130), -1)
+        result = self.reader.read(frame, phase='deploy')
+        occupied = [cell.cell_id for cell in result.cells if cell.occupancy == 'occupied']
+        self.assertEqual(occupied, ['camp[0,0]'])
+
+    def test_diagnostic_renderer_draws_on_a_copy_of_the_real_frame(self):
+        from utils.field_diagnostics import render_field_diagnostic
+        frame = self.green_field()
+        before = frame.copy()
+        observation = self.reader.read(frame, phase='deploy')
+        annotated = render_field_diagnostic(frame, observation)
+        self.assertEqual(annotated.shape, frame.shape)
+        self.assertFalse(np.array_equal(annotated, before))
+        self.assertTrue(np.array_equal(frame, before))
+
     def test_green_empty_field_marks_cells_empty(self):
         result = self.reader.read(self.green_field(), phase='deploy')
         self.assertEqual(result.empty_count, 18)
@@ -76,6 +132,18 @@ class FieldReaderTests(unittest.TestCase):
         self.assertTrue(all(cell.unit_name is None for cell in result.cells))
         self.assertTrue(all(cell.stars is None for cell in result.cells))
         self.assertTrue(all(cell.ownership == 'unknown' for cell in result.cells))
+
+    def test_identical_units_in_separate_cells_keep_both_identities(self):
+        from unittest.mock import patch
+        frame = self.green_field()
+        for x in (270, 360):
+            cv2.rectangle(frame, (x - 30, 853), (x + 30, 864), (255, 130, 20), -1)
+            cv2.rectangle(frame, (x - 15, 878), (x + 15, 914), (80, 90, 130), -1)
+        with patch.object(self.reader, '_template_identity',
+                          return_value=('knight', 'field_template', 0.98)):
+            result = self.reader.read(frame, phase='deploy')
+        named = [cell for cell in result.cells if cell.unit_name == 'knight']
+        self.assertEqual([cell.cell_id for cell in named], ['camp[0,0]', 'camp[0,1]'])
 
 
 if __name__ == '__main__':
@@ -175,6 +243,7 @@ class FieldObserverCLITests(unittest.TestCase):
         runtime._deploy_played = False
         runtime.handle_deploy_phase = Mock(return_value={'elixir': 3, 'reason': 'ok'})
         with patch('bot.time.time', side_effect=[0, 0, 2]), \
+             patch('bot.logger.info'), \
              patch('bot.time.sleep'):
             runtime.run(auto_search=False, duration=1)
         runtime.adb.screenshot.assert_called_once_with()
