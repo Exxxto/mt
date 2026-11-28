@@ -5,7 +5,7 @@ from core.action_verifier import ActionResult, ActionStatus, Observation
 from core.bench_reader import BenchObservation, BenchSlot
 from core.board_state import BoardState, ShopCard
 from core.field_reader import FieldCell, FieldObservation
-from core.game_state import GameStateTracker
+from core.game_state import GameStateObserver, GameStateTracker
 
 
 def field_observation(occupied=None, *, unknown=(), frame_id=1, phase='deploy'):
@@ -111,8 +111,18 @@ class GameStateTrackerTests(unittest.TestCase):
         second = self.observe(field_observation(unknown=(4,)), frame_id=2)
         unit = next(item for item in second.units if item.instance_id == instance_id)
         self.assertIsNone(unit.position)
+        self.assertIsNone(unit.name)
+        self.assertEqual(unit.last_known_name, 'knight')
         self.assertEqual(unit.last_known_position, ('field', 4))
         self.assertEqual(unit.presence, 'unknown')
+
+    def test_temporary_recognition_loss_can_recover_same_unique_instance(self):
+        first = self.observe(field_observation({4: ('knight', 'own')}), frame_id=1)
+        self.observe(field_observation(unknown=(4,)), frame_id=2)
+        restored = self.observe(field_observation({4: ('knight', 'own')}), frame_id=3)
+        self.assertEqual(len(restored.units), 1)
+        self.assertEqual(first.units[0].instance_id, restored.units[0].instance_id)
+        self.assertEqual(restored.units[0].position, ('field', 4))
 
     def test_single_unambiguous_move_keeps_the_instance_id(self):
         first = self.observe(field_observation({4: ('knight', 'own')}), frame_id=1)
@@ -156,6 +166,13 @@ class GameStateTrackerTests(unittest.TestCase):
         self.assertEqual(battle.units[0].position, ('field', 4))
         self.assertEqual(battle.battle_units[0].position, ('field', 9))
 
+    def test_enemy_units_are_recorded_only_in_temporary_battle_observations(self):
+        field = field_observation({9: ('archer', 'enemy')}, phase='battle')
+        state = self.observe(field, phase='battle')
+        self.assertEqual(state.units, ())
+        self.assertEqual(len(state.battle_units), 1)
+        self.assertEqual(state.battle_units[0].team, 'enemy')
+
     def test_round_change_preserves_match_but_new_match_clears_old_units(self):
         self.observe(field_observation({4: ('knight', 'own')}), frame_id=1)
         round_two = self.observe(field_observation({4: ('knight', 'own')}),
@@ -171,9 +188,11 @@ class GameStateTrackerTests(unittest.TestCase):
         result = purchase('buy-unknown', ActionStatus.UNKNOWN)
         self.assertTrue(self.tracker.record_transaction(result, name='knight', cost=2))
         self.assertFalse(self.tracker.record_transaction(result, name='knight', cost=2))
+        self.assertTrue(self.tracker.record_transaction(
+            purchase('buy-unknown', ActionStatus.CONFIRMED), name='knight', cost=2))
         state = self.observe(field_observation())
-        self.assertEqual(state.pending_transactions[0].action_id, 'buy-unknown')
-        self.assertEqual(state.confirmed_actions, ())
+        self.assertEqual(state.pending_transactions, ())
+        self.assertEqual(len(state.confirmed_actions), 1)
 
     def test_one_unknown_unit_does_not_remove_other_safe_operation_candidates(self):
         state = self.observe(field_observation({4: ('knight', 'own')}, unknown=(8,)),
@@ -192,6 +211,178 @@ class GameStateTrackerTests(unittest.TestCase):
         state = self.observe(field_observation(), match_id='match-2', frame_id=2)
         self.assertEqual(state.pending_transactions, ())
         self.assertEqual(state.confirmed_actions, ())
+
+
+class GameStateObserverTests(unittest.TestCase):
+    @staticmethod
+    def frame():
+        import cv2
+        import numpy as np
+        frame = np.full((1600, 900, 3), (30, 150, 45), dtype=np.uint8)
+        bench = cv2.imread('templates/empty_bench.png')
+        frame[1234:1346, 160:646] = bench
+        return frame
+
+    def observer(self, diagnostics=None):
+        from unittest.mock import Mock
+        from core.bench_reader import BenchReader
+        from core.field_reader import FieldReader
+        diagnostics = diagnostics or Mock(enabled=True)
+        board_reader = Mock()
+        board_reader.read.return_value = BoardState(phase='deploy', elixir=None, own_units=None)
+        return GameStateObserver(
+            diagnostics, board_reader,
+            field_reader=FieldReader(field_templates='missing', bench_templates='missing'),
+            bench_reader=BenchReader(model_dir='missing'),
+        )
+
+    def test_observe_state_reads_existing_frame_and_emits_only_initial_snapshot_for_unchanged_frames(self):
+        observer = self.observer()
+        frame = self.frame()
+        observer.observe(frame, phase='deploy', match_id='match-1', round_index=1, frame_id=4)
+        observer.observe(frame, phase='deploy', match_id='match-1', round_index=1, frame_id=5)
+        events = [call.args[0] for call in observer.diagnostics.event.call_args_list]
+        self.assertEqual(events.count('game_state_snapshot'), 1)
+        self.assertEqual(events.count('game_state_changed'), 0)
+        observer.board_reader.read.assert_has_calls([unittest.mock.call(frame)] * 2)
+
+    def test_new_match_emits_a_new_snapshot_instead_of_carrying_previous_state(self):
+        observer = self.observer()
+        frame = self.frame()
+        observer.observe(frame, phase='deploy', match_id='match-1', round_index=1, frame_id=1)
+        observer.observe(frame, phase='deploy', match_id='match-2', round_index=1, frame_id=2)
+        events = [call.args[0] for call in observer.diagnostics.event.call_args_list]
+        self.assertEqual(events.count('game_state_snapshot'), 2)
+
+    def test_screenshot_failure_marks_last_snapshot_stale_once(self):
+        observer = self.observer()
+        observer.observe(self.frame(), phase='deploy', match_id='match-1', frame_id=1)
+        observer.mark_stale()
+        observer.mark_stale()
+        self.assertEqual(observer.previous.freshness, 'stale')
+        self.assertTrue(observer.previous.incomplete)
+        events = [call.args[0] for call in observer.diagnostics.event.call_args_list]
+        self.assertEqual(events.count('game_state_changed'), 1)
+
+    def test_unit_and_conflict_events_are_emitted_when_observations_change(self):
+        from unittest.mock import Mock
+        diagnostics = Mock(enabled=True)
+        board_reader = Mock()
+        board_reader.read.side_effect = [
+            BoardState(phase='deploy', elixir=3, own_units=0),
+            BoardState(phase='deploy', elixir=3, own_units=0),
+        ]
+        fields = Mock()
+        fields.read.side_effect = [
+            field_observation({4: ('knight', 'own')}, frame_id=1),
+            field_observation({9: ('knight', 'own')}, frame_id=2),
+        ]
+        benches = Mock()
+        benches.read.side_effect = [bench_observation(frame_id=1), bench_observation(frame_id=2)]
+        observer = GameStateObserver(diagnostics, board_reader, GameStateTracker(), fields, benches)
+        observer.observe(object(), phase='deploy', match_id='match-1', round_index=1, frame_id=1)
+        observer.observe(object(), phase='deploy', match_id='match-1', round_index=1, frame_id=2)
+        events = [call.args[0] for call in diagnostics.event.call_args_list]
+        self.assertIn('unit_identity_updated', events)
+        self.assertIn('unit_position_updated', events)
+        self.assertIn('game_state_conflict', events)
+
+    def test_confirmed_transaction_event_is_deduplicated(self):
+        from unittest.mock import Mock
+        observer = self.observer(Mock(enabled=True))
+        observer.observe(self.frame(), phase='deploy', match_id='match-1', frame_id=1)
+        result = purchase('buy-event')
+        observer.record_transaction(result, name='knight', cost=2)
+        observer.record_transaction(result, name='knight', cost=2)
+        events = [call.args[0] for call in observer.diagnostics.event.call_args_list]
+        self.assertEqual(events.count('transaction_reconciled'), 1)
+        event_call = next(call for call in observer.diagnostics.event.call_args_list
+                          if call.args[0] == 'transaction_reconciled')
+        self.assertEqual(event_call.kwargs['frame_id'], 2)
+
+    def test_identity_loss_emits_unit_identity_update(self):
+        from unittest.mock import Mock
+        diagnostics = Mock(enabled=True)
+        board_reader = Mock()
+        board_reader.read.return_value = BoardState(phase='deploy', elixir=3, own_units=1)
+        fields = Mock()
+        fields.read.side_effect = [
+            field_observation({4: ('knight', 'own')}, frame_id=1),
+            field_observation({4: (None, 'own')}, frame_id=2),
+        ]
+        benches = Mock()
+        benches.read.side_effect = [bench_observation(frame_id=1), bench_observation(frame_id=2)]
+        observer = GameStateObserver(diagnostics, board_reader, GameStateTracker(), fields, benches)
+        observer.observe(object(), phase='deploy', match_id='match-1', frame_id=1)
+        observer.observe(object(), phase='deploy', match_id='match-1', frame_id=2)
+        event_calls = [call for call in diagnostics.event.call_args_list
+                       if call.args[0] == 'unit_identity_updated']
+        self.assertEqual(event_calls[-1].kwargs['data']['to'], None)
+        self.assertEqual(event_calls[-1].kwargs['data']['last_known_name'], 'knight')
+
+    def test_observe_state_enables_diagnostics_and_tracker_from_cli(self):
+        import sys
+        import bot
+        from unittest.mock import Mock, patch
+        diagnostics = Mock(enabled=True)
+        with patch.object(sys, 'argv', ['bot.py', '--observe-state']), \
+             patch.object(bot.DiagnosticsSession, 'create', return_value=diagnostics) as create, \
+             patch.object(bot, 'MergeTacticsBot') as bot_class:
+            bot.main()
+        self.assertTrue(create.call_args.kwargs['metadata']['parameters']['diagnostics'])
+        self.assertTrue(create.call_args.kwargs['metadata']['parameters']['observe_state'])
+        bot_class.assert_called_once_with(diagnostics=diagnostics, observe_state=True)
+
+    def test_bot_wires_state_observer_to_existing_readers_and_planner(self):
+        import bot
+        from unittest.mock import Mock, patch
+        diagnostics = Mock(enabled=True)
+        game_logic = Mock()
+        game_logic.reader = Mock()
+        with patch.object(bot, 'ADBController'), patch.object(bot, 'ImageProcessor'), \
+                patch.object(bot, 'GameLogic', return_value=game_logic):
+            runtime = bot.MergeTacticsBot(diagnostics=diagnostics, observe_state=True)
+        self.assertIs(runtime.game_state_observer.board_reader, game_logic.reader)
+        self.assertIs(game_logic.planner.game_state_observer, runtime.game_state_observer)
+        self.assertFalse(hasattr(runtime, 'field_observer'))
+
+    def test_run_passes_the_existing_screenshot_to_state_observer_without_an_extra_capture(self):
+        import bot
+        from unittest.mock import Mock, patch
+        frame = self.frame()
+        runtime = bot.MergeTacticsBot.__new__(bot.MergeTacticsBot)
+        runtime.diagnostics = Mock(enabled=True)
+        runtime.diagnostics.frame_id.return_value = 8
+        runtime.diagnostics._match_id = None
+        runtime.diagnostics._round_index = None
+        runtime.adb = Mock()
+        runtime.adb.screenshot.return_value = frame
+        runtime.game_logic = Mock()
+        runtime.game_logic.phase.return_value = 'deploy'
+        runtime.handle_end_screen = Mock(return_value=False)
+        runtime.collect_orbs = Mock(return_value=frame)
+        runtime.game_state_observer = Mock()
+        runtime.verify_actions = False
+        runtime._deploy_played = False
+        runtime.handle_deploy_phase = Mock(return_value={'elixir': 3, 'reason': 'ok'})
+        with patch('bot.time.time', side_effect=[0, 0, 2]), patch('bot.logger.info'), patch('bot.time.sleep'):
+            runtime.run(auto_search=False, duration=1)
+        runtime.adb.screenshot.assert_called_once_with()
+        runtime.game_state_observer.observe.assert_called_once_with(
+            frame, phase='deploy', match_id=None, round_index=None, frame_id=8)
+
+    def test_run_marks_state_stale_when_screenshot_capture_fails(self):
+        import bot
+        from unittest.mock import Mock, patch
+        runtime = bot.MergeTacticsBot.__new__(bot.MergeTacticsBot)
+        runtime.diagnostics = Mock(enabled=True)
+        runtime.adb = Mock()
+        runtime.adb.screenshot.side_effect = RuntimeError('offline')
+        runtime.game_state_observer = Mock()
+        with patch('bot.time.time', side_effect=[0, 0, 2]), \
+             patch('bot.logger.info'), patch('bot.logger.error'), patch('bot.time.sleep'):
+            runtime.run(auto_search=False, duration=1)
+        runtime.game_state_observer.mark_stale.assert_called_once_with()
 
 
 if __name__ == '__main__':

@@ -86,9 +86,11 @@ def _diagnostics_metadata(args):
         "parameters": {
             "diagnostics": bool(args.diagnostics or args.record_frames
                                 or getattr(args, "observe_bench", False)
-                                or getattr(args, "observe_field", False)),
+                                or getattr(args, "observe_field", False)
+                                or getattr(args, "observe_state", False)),
             "observe_bench": getattr(args, "observe_bench", False),
             "observe_field": getattr(args, "observe_field", False),
+            "observe_state": getattr(args, "observe_state", False),
             "record_frames": bool(args.record_frames),
             "auto_search": not args.no_search,
             "duration_seconds": args.duration,
@@ -106,17 +108,21 @@ def diagnostics_enabled(bot):
 
 class MergeTacticsBot:
     def __init__(self, diagnostics=None, verify_actions=False, max_frame_age_seconds=3.0,
-                 observe_bench=False, observe_field=False):
+                 observe_bench=False, observe_field=False, observe_state=False):
         self.diagnostics = diagnostics
         self.adb = ADBController(ADB_PATH)
         self.image_processor = ImageProcessor()
         self.game_logic = GameLogic(self.adb, self.image_processor, diagnostics=diagnostics,
                                     verify_actions=verify_actions,
                                     max_frame_age_seconds=max_frame_age_seconds)
-        if observe_bench and diagnostics and diagnostics.enabled:
+        if observe_state and diagnostics and diagnostics.enabled:
+            from core.game_state import GameStateObserver
+            self.game_state_observer = GameStateObserver(diagnostics, self.game_logic.reader)
+            self.game_logic.planner.game_state_observer = self.game_state_observer
+        if observe_bench and not observe_state and diagnostics and diagnostics.enabled:
             from core.bench_reader import BenchObserver
             self.game_logic.planner.bench_observer = BenchObserver(diagnostics)
-        if observe_field and diagnostics and diagnostics.enabled:
+        if observe_field and not observe_state and diagnostics and diagnostics.enabled:
             from core.field_reader import FieldObserver
             self.field_observer = FieldObserver(diagnostics)
         self.verify_actions = verify_actions
@@ -422,6 +428,9 @@ class MergeTacticsBot:
                 self._current_frame_captured_at = time.monotonic()
             except Exception as e:
                 logger.error(f"[BOT] screenshot failed: {e}")
+                state_observer = getattr(self, "game_state_observer", None)
+                if state_observer is not None:
+                    state_observer.mark_stale()
                 if diagnostics_enabled(self):
                     self.diagnostics.event("screenshot_error", source="MergeTacticsBot.run",
                                            data={"error_type": type(e).__name__, "certainty": "observed"})
@@ -454,6 +463,14 @@ class MergeTacticsBot:
             if observer is not None and phase in ("deploy", "battle"):
                 observer.observe(screen, phase=phase,
                                  frame_id=self.diagnostics.frame_id(screen))
+            state_observer = getattr(self, "game_state_observer", None)
+            if state_observer is not None and phase in ("deploy", "battle"):
+                state_observer.observe(
+                    screen, phase=phase,
+                    match_id=getattr(self.diagnostics, "_match_id", None),
+                    round_index=getattr(self.diagnostics, "_round_index", None),
+                    frame_id=self.diagnostics.frame_id(screen),
+                )
             if phase == "deploy":
                 if not self._deploy_played:
                     summary = (self.handle_deploy_phase(screen, self._current_frame_captured_at)
@@ -532,6 +549,8 @@ def main():
                         help="observe reserve slots and record diagnostics")
     parser.add_argument("--observe-field", action="store_true",
                         help="observe battlefield cells and record diagnostics")
+    parser.add_argument("--observe-state", action="store_true",
+                        help="observe and reconcile full game state alongside the normal bot strategy")
     parser.add_argument("--verify-actions", action="store_true",
                         help="require visual confirmation before updating purchase state")
     parser.add_argument("--max-frame-age", type=positive_seconds, default=3.0,
@@ -561,7 +580,7 @@ def main():
 
     diagnostics = None
     if (args.diagnostics or args.record_frames or args.verify_actions
-            or args.observe_bench or args.observe_field):
+            or args.observe_bench or args.observe_field or args.observe_state):
         try:
             diagnostics = DiagnosticsSession.create(
                 root=args.diagnostics_dir,
@@ -586,6 +605,8 @@ def main():
             bot_options["observe_bench"] = True
         if args.observe_field:
             bot_options["observe_field"] = True
+        if args.observe_state:
+            bot_options["observe_state"] = True
         bot = MergeTacticsBot(**bot_options)
         if args.collect_dataset:
             from core.dataset_collection import TargetedPurchaseSelector

@@ -292,6 +292,10 @@ class DeployPlanner:
                     before=pending["before"], after=current, cost=pending["cost"],
                     allow_unit_count=not state.safe_mode,
                 )
+                state_observer = getattr(self, 'game_state_observer', None)
+                if state_observer is not None:
+                    state_observer.record_transaction(resolution, name=pending['name'],
+                                                      cost=pending['cost'])
                 if resolution.status is ActionStatus.CONFIRMED:
                     state.buy(pending["name"], action_id=pending["action_id"])
                     resolved_buys.append(pending["name"])
@@ -424,6 +428,7 @@ class DeployPlanner:
                 reason = "phase_ended"
                 break
 
+            state_observer = getattr(self, 'game_state_observer', None)
             if self.verify_actions:
                 frame_age_ms = max(0, round((time.monotonic() - captured_at) * 1000))
                 if diagnostic_enabled:
@@ -584,6 +589,8 @@ class DeployPlanner:
                         )
                         if result.status is not ActionStatus.UNKNOWN:
                             break
+                if state_observer is not None:
+                    state_observer.record_transaction(result, name=choice.name, cost=choice.cost)
                 if diagnostic_enabled:
                     self.diagnostics.event(
                         "action_verification_result", frame_id=frame_id, action_id=action_id,
@@ -661,6 +668,26 @@ class DeployPlanner:
                         break
                     last_observed_elixir = elixir
                 continue
+            elif state_observer is not None:
+                after_cards = self.reader.shop_cards(screen) if screen is not None else []
+                before_observation = Observation(
+                    phase=self.reader.phase(before_screen), elixir=elixir_before,
+                    shop_cards=self._shop_signature(cards),
+                    selected_slot=self._selected_signature(cards, choice),
+                )
+                after_observation = Observation(
+                    phase=self.reader.phase(screen) if screen is not None else None,
+                    elixir=read, shop_cards=self._shop_signature(after_cards),
+                    selected_slot=self._selected_signature(after_cards, choice),
+                )
+                result = self.action_verifier.verify_purchase(
+                    action_id=action_id or f"local-{uuid.uuid4().hex}",
+                    adb_status="succeeded", frame_before=before_frame_id,
+                    frame_after=frame_id, before=before_observation,
+                    after=after_observation, cost=choice.cost,
+                    started_at=verification_started, allow_unit_count=False,
+                )
+                state_observer.record_transaction(result, name=choice.name, cost=choice.cost)
             # A successful buy spends elixir and takes the card off the shelf, so
             # only treat it as "bench full" when the balance did not drop AND the
             # same card is still on offer.

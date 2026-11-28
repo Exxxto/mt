@@ -317,6 +317,31 @@ class DeployPlannerExecutionTests(unittest.TestCase):
         observer.observe.assert_any_call(updated, reason="after_buy")
 
     @patch("core.strategy.time.sleep")
+    def test_game_state_observer_verifies_purchase_without_changing_strategy(self, _sleep):
+        initial, updated = object(), object()
+        planner, _reader, adb, _ip = self.planner(
+            frames=[updated], elixir_by_frame={initial: 3, updated: 1},
+            cards_by_frame={initial: [ShopCard('knight', 2, (100, 100), slot_index=0)],
+                            updated: [ShopCard('archer', 1, (100, 100), slot_index=0)]},
+        )
+        planner.diagnostics = Mock(enabled=True)
+        planner.diagnostics.new_action_id.return_value = 'action-observed'
+        planner.diagnostics.frame_id.return_value = 2
+        planner.diagnostics.record_frame.return_value = 1
+        observer = planner.game_state_observer = Mock()
+        state = RunState()
+
+        result = planner.play(initial, state, max_buys=1)
+
+        self.assertEqual(result['bought'], ['knight'])
+        self.assertEqual(state.purchases, ['knight'])
+        self.assertFalse(planner.verify_actions)
+        self.assertEqual(adb.screenshots, 1)
+        verified = observer.record_transaction.call_args.args[0]
+        self.assertEqual(verified.status.value, 'CONFIRMED')
+        self.assertEqual(verified.action_id, 'action-observed')
+
+    @patch("core.strategy.time.sleep")
     def test_unknown_elixir_polls_then_returns_no_elixir(self, _sleep):
         planner, _reader, adb, _ip = self.planner(elixir_by_frame={})
 
