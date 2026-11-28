@@ -51,8 +51,15 @@ class FieldReader:
 
     def __init__(self, grid_path='grid_positions.json',
                  field_templates='templates/field', bench_templates='templates/bench'):
-        self.cells = self._load_cells(grid_path)
-        self.polygons = self._cell_polygons(self.cells)
+        self.geometry = self._load_geometry()
+        self.half_boundary_y = self.geometry.get('half_boundary_y')
+        self.cells = self._load_cells(grid_path, self.geometry)
+        self.polygons = self._cell_polygons(self.cells, self.geometry)
+        # Legacy health-bar anchor lookup only; calibrated cell geometry lives
+        # in field_geometry.json and never derives from these ROI centers.
+        self.health_bar_reference_centers = {
+            name: ((bounds[0] + bounds[2]) // 2, (bounds[1] + bounds[3]) // 2)
+            for name, _, bounds in self.cells}
         self.templates = []
         for method, directory in (('field_template', field_templates),
                                   ('bench_template', bench_templates)):
@@ -62,39 +69,10 @@ class FieldReader:
                     self.templates.append((path.stem.split('__', 1)[0], method, template))
 
     @staticmethod
-    def _cell_polygons(cells):
-        if not cells:
-            return {}
-        points = [center for _, center, _ in cells]
-        x0 = max(0, min(x for x, _ in points) - 48)
-        y0 = max(0, min(y for _, y in points) - 46)
-        x1 = min(900, max(x for x, _ in points) + 49)
-        y1 = min(1600, max(y for _, y in points) + 47)
-        polygons = {}
-        for name, (px, py), _ in cells:
-            polygon = [(float(x0), float(y0)), (float(x1), float(y0)),
-                       (float(x1), float(y1)), (float(x0), float(y1))]
-            for qx, qy in points:
-                if (px, py) == (qx, qy):
-                    continue
-                nx, ny = qx - px, qy - py
-                limit = (qx * qx + qy * qy - px * px - py * py) / 2
-                clipped = []
-                for start, end in zip(polygon, polygon[1:] + polygon[:1]):
-                    start_value = nx * start[0] + ny * start[1] - limit
-                    end_value = nx * end[0] + ny * end[1] - limit
-                    start_inside, end_inside = start_value <= 0, end_value <= 0
-                    if start_inside != end_inside:
-                        ratio = start_value / (start_value - end_value)
-                        clipped.append((start[0] + ratio * (end[0] - start[0]),
-                                        start[1] + ratio * (end[1] - start[1])))
-                    if end_inside:
-                        clipped.append(end)
-                polygon = clipped
-                if not polygon:
-                    break
-            polygons[name] = tuple((round(x), round(y)) for x, y in polygon)
-        return polygons
+    def _cell_polygons(cells, geometry):
+        names = {name for name, _, _ in cells}
+        return {cell['name']: tuple(tuple(point) for point in cell['vertices'])
+                for cell in geometry.get('cells', []) if cell['name'] in names}
 
     @staticmethod
     def _search_bounds(center, frame_shape, above, below, half_width):
@@ -104,14 +82,48 @@ class FieldReader:
                 min(width, x + half_width), min(height, y + below))
 
     @staticmethod
-    def _load_cells(path):
+    def _load_geometry():
+        path = Path(__file__).resolve().parents[1] / 'config' / 'field_geometry.json'
+        try:
+            geometry = json.loads(path.read_text(encoding='utf-8'))
+        except (OSError, ValueError, TypeError):
+            return {}
+        if not isinstance(geometry, dict):
+            return {}
+        if geometry.get('resolution') != [900, 1600]:
+            return {}
+        cells = geometry.get('cells')
+        if not isinstance(cells, list) or len(cells) != 18:
+            return {}
+        valid = []
+        for cell in cells:
+            if not isinstance(cell, dict) or not str(cell.get('name', '')).startswith('camp['):
+                return {}
+            center, vertices = cell.get('center'), cell.get('vertices')
+            if (not isinstance(center, list) or len(center) != 2
+                    or any(not isinstance(value, int) for value in center)
+                    or not isinstance(vertices, list) or len(vertices) != 6
+                    or any(not isinstance(point, list) or len(point) != 2
+                           or any(not isinstance(value, (int, float)) for value in point)
+                           for point in vertices)):
+                return {}
+            valid.append(cell)
+        geometry['cells'] = valid
+        return geometry
+
+    @staticmethod
+    def _load_cells(path, geometry):
         try:
             rows = json.loads(Path(path).read_text(encoding='utf-8-sig'))
         except (OSError, ValueError, TypeError):
             return []
+        measured = {cell['name']: tuple(cell['center'])
+                    for cell in geometry.get('cells', [])}
         cells = []
         for row in rows if isinstance(rows, list) else []:
             if not isinstance(row, dict) or not str(row.get('name', '')).startswith('camp['):
+                continue
+            if row['name'] not in measured:
                 continue
             rect = row.get('rect')
             if (not isinstance(rect, list) or len(rect) != 4
@@ -120,14 +132,14 @@ class FieldReader:
             x0, y0, x1, y1 = rect
             if not (0 <= x0 < x1 <= 900 and 0 <= y0 < y1 <= 1600):
                 continue
-            cells.append((row['name'], ((x0 + x1) // 2, (y0 + y1) // 2), tuple(rect)))
+            cells.append((row['name'], measured[row['name']], tuple(rect)))
         return cells
 
     def _unknown(self, reason, match_id, round_index, frame_id, phase, started):
         cells = [FieldCell(name, center, bounds, unknown_reason=reason,
                            polygon=self.polygons.get(name, ()),
-                           model_search_bounds=self._search_bounds(center, (1600, 900), 16, 104, 70),
-                           health_bar_search_bounds=self._search_bounds(center, (1600, 900), 50, 10, 60))
+                           model_search_bounds=self._search_bounds(center, (1600, 900), 90, 60, 70),
+                           health_bar_search_bounds=self._search_bounds(center, (1600, 900), 100, 10, 60))
                  for name, center, bounds in self.cells]
         return FieldObservation(cells, 0, 0, len(cells),
                                (time.perf_counter() - started) * 1000,
@@ -169,8 +181,14 @@ class FieldReader:
     @staticmethod
     def _grass_ratio(hsv, bounds, origin, polygon=None):
         x0, y0, x1, y1 = bounds
+        if polygon:
+            x0 = min(point[0] for point in polygon)
+            y0 = min(point[1] for point in polygon)
+            x1 = max(point[0] for point in polygon)
+            y1 = max(point[1] for point in polygon)
         ox, oy = origin
-        ix0, iy0 = max(0, x0 + 8 - ox), max(0, y0 + 24 - oy)
+        y_inset = 4 if polygon else 24
+        ix0, iy0 = max(0, x0 + 8 - ox), max(0, y0 + y_inset - oy)
         ix1, iy1 = min(hsv.shape[1], x1 - 8 - ox), min(hsv.shape[0], y1 - oy)
         interior = hsv[iy0:iy1, ix0:ix1]
         if not interior.size:
@@ -203,6 +221,17 @@ class FieldReader:
                 matches.append((name, center, bounds))
         return matches[0] if len(matches) == 1 else None
 
+    def _cell_for_health_bar(self, point):
+        x, y = point
+        if not self.health_bar_reference_centers:
+            return None
+        name, center = min(self.health_bar_reference_centers.items(),
+                           key=lambda item: (item[1][0] - x) ** 2
+                           + (item[1][1] - y) ** 2)
+        if ((center[0] - x) ** 2 + (center[1] - y) ** 2) ** 0.5 > 36:
+            return None
+        return next((entry for entry in self.cells if entry[0] == name), None)
+
     @staticmethod
     def _model_ground_point(frame, bar_bounds):
         bx0, by0, bx1, by1 = bar_bounds
@@ -234,7 +263,7 @@ class FieldReader:
             if support is None or len(support) < 24:
                 return None, None
             sx, sy, sw, sh = cv2.boundingRect(support)
-            if sw > max(60, width * 1.8):
+            if sh < 20 or sw > max(60, width * 1.8):
                 return None, None
             return None, (x0 + sx, y0 + sy, x0 + sx + sw, y0 + sy + sh)
         _, _, mx0, my0, mx1, my1 = min(candidates)
@@ -263,20 +292,27 @@ class FieldReader:
                          'unit_name': None, 'stars': None, 'method': None,
                          'confidence': 0.0, 'unknown_reason': 'no_clear_visual_evidence'}
                   for name, _, _ in self.cells}
-        x0 = min(bounds[0] for _, _, bounds in self.cells)
+        x0 = min(min(bounds[0], min(point[0] for point in self.polygons[name]))
+                 for name, _, bounds in self.cells)
         y0 = min(bounds[1] for _, _, bounds in self.cells)
-        x1 = max(bounds[2] for _, _, bounds in self.cells)
-        y1 = max(bounds[3] for _, _, bounds in self.cells)
+        x1 = max(max(bounds[2], max(point[0] for point in self.polygons[name]))
+                 for name, _, bounds in self.cells)
+        y1 = max(max(bounds[3], max(point[1] for point in self.polygons[name]))
+                 for name, _, bounds in self.cells)
         hsv = cv2.cvtColor(frame[y0:y1, x0:x1], cv2.COLOR_BGR2HSV)
-        colour_masks = (
-            ('own', cv2.inRange(hsv, (85, 105, 75), (130, 255, 255))),
-            ('enemy', cv2.bitwise_or(cv2.inRange(hsv, (0, 110, 65), (10, 255, 255)),
-                                     cv2.inRange(hsv, (170, 110, 65), (180, 255, 255)))),
-        )
+        bar_x0 = min(bounds[0] for _, _, bounds in self.cells)
+        bar_y0 = min(bounds[1] for _, _, bounds in self.cells)
+        bar_x1 = max(bounds[2] for _, _, bounds in self.cells)
+        bar_y1 = max(bounds[3] for _, _, bounds in self.cells)
+        bar_hsv = cv2.cvtColor(frame[bar_y0:bar_y1, bar_x0:bar_x1], cv2.COLOR_BGR2HSV)
         occupied = {}
         unresolved = {}
         horizontal_bar = cv2.getStructuringElement(cv2.MORPH_RECT, (21, 3))
-        for ownership, mask in colour_masks:
+        for ownership in ('own', 'enemy'):
+            mask = (cv2.inRange(bar_hsv, (85, 105, 75), (130, 255, 255))
+                    if ownership == 'own' else
+                    cv2.bitwise_or(cv2.inRange(bar_hsv, (0, 110, 65), (10, 255, 255)),
+                                   cv2.inRange(bar_hsv, (170, 110, 65), (180, 255, 255))))
             mask = cv2.morphologyEx(mask, cv2.MORPH_OPEN, horizontal_bar)
             mask = cv2.morphologyEx(mask, cv2.MORPH_CLOSE,
                                     np.ones((3, 3), dtype=np.uint8))
@@ -287,47 +323,26 @@ class FieldReader:
                 if not (24 <= width <= 115 and 6 <= height <= 20
                         and aspect >= 2.4 and area >= 200):
                     continue
-                bar_bounds = (x0 + bx, y0 + by, x0 + bx + width, y0 + by + height)
-                ground_point, model_bounds = self._model_ground_point(frame, bar_bounds)
-                if ground_point is None:
-                    fallback = (x0 + centroids[index][0], y0 + centroids[index][1] + 23)
-                    cell = self._cell_at_point(fallback)
-                    if cell is not None and model_bounds is not None:
-                        name = cell[0]
-                        score = min(0.90, 0.74 + min(aspect, 8) / 100)
-                        occupied[name] = (score, ownership, bar_bounds, model_bounds,
-                                          None, fallback)
-                    elif cell is not None:
-                        unresolved[cell[0]] = ('health_bar_without_model_support',
-                                               bar_bounds, model_bounds, None, fallback)
-                    continue
-                projected_anchor = (x0 + centroids[index][0],
-                                    y0 + centroids[index][1] + 23)
-                health_cell = self._cell_at_point(projected_anchor)
-                ground_cell = self._cell_at_point(ground_point)
-                ground_distance = (float('inf') if ground_cell is None else
-                                   ((ground_cell[1][0] - ground_point[0]) ** 2
-                                    + (ground_cell[1][1] - ground_point[1]) ** 2) ** 0.5)
-                # Distant blobs often include shadows or a neighboring model.
-                contact_gap = abs(ground_point[1] - projected_anchor[1])
-                use_ground_point = (ground_cell is not None and ground_distance <= 36
-                                    and contact_gap <= 60
-                                    and (ground_cell == health_cell or health_cell is None))
-                cell = ground_cell if use_ground_point else health_cell
+                anchor = (bar_x0 + centroids[index][0],
+                          bar_y0 + centroids[index][1] + 23)
+                cell = self._cell_for_health_bar(anchor)
                 if cell is None:
                     continue
-                assignment_point = ground_point if use_ground_point else projected_anchor
-                if not use_ground_point:
-                    ground_point = None
                 name, center, bounds = cell
+                bar_bounds = (bar_x0 + bx, bar_y0 + by,
+                              bar_x0 + bx + width, bar_y0 + by + height)
+                support_ratio = self._grass_ratio(bar_hsv, bounds, (bar_x0, bar_y0))
+                if support_ratio is None or support_ratio >= 0.999:
+                    unresolved[name] = ('health_bar_without_model_support', bar_bounds,
+                                        None, None, anchor)
+                    continue
                 score = min(0.99, 0.82 + min(aspect, 8) / 100)
                 if name not in occupied or score > occupied[name][0]:
-                    occupied[name] = (score, ownership, bar_bounds, model_bounds,
-                                      ground_point, assignment_point)
+                    occupied[name] = (score, ownership, bar_bounds, None, None, anchor)
                 elif ownership != occupied[name][1]:
                     prior_score = occupied[name][0]
                     occupied[name] = (max(score, prior_score), 'unknown', bar_bounds,
-                                      model_bounds, ground_point, assignment_point)
+                                      None, None, anchor)
 
         for name, center, bounds in self.cells:
             if name in unresolved:
@@ -338,7 +353,7 @@ class FieldReader:
                 if ownership == 'enemy' and phase == 'deploy':
                     states[name]['unknown_reason'] = 'red_bar_or_effect_during_deploy'
                     continue
-                model_bounds = self._search_bounds(center, frame.shape, 16, 104, 70)
+                model_bounds = self._search_bounds(center, frame.shape, 90, 60, 70)
                 unit_name, template_method, template_score = self._template_identity(
                     frame, center, model_bounds)
                 reasons = []
@@ -356,8 +371,12 @@ class FieldReader:
                 }
                 continue
 
-            grass_ratio = self._grass_ratio(hsv, bounds, (x0, y0),
-                                            self.polygons.get(name))
+            polygon = self.polygons.get(name)
+            polygon_bounds = ((min(point[0] for point in polygon),
+                               min(point[1] for point in polygon),
+                               max(point[0] for point in polygon),
+                               max(point[1] for point in polygon)) if polygon else bounds)
+            grass_ratio = self._grass_ratio(hsv, polygon_bounds, (x0, y0), polygon)
             if grass_ratio is not None:
                 if grass_ratio >= 0.995:
                     states[name] = {'occupancy': 'empty', 'ownership': 'unknown',
@@ -370,8 +389,8 @@ class FieldReader:
 
         cells = [FieldCell(name, center, bounds, **states[name],
                            polygon=self.polygons.get(name, ()),
-                           model_search_bounds=self._search_bounds(center, frame.shape, 16, 104, 70),
-                           health_bar_search_bounds=self._search_bounds(center, frame.shape, 50, 10, 60),
+                           model_search_bounds=self._search_bounds(center, frame.shape, 90, 60, 70),
+                           health_bar_search_bounds=self._search_bounds(center, frame.shape, 100, 10, 60),
                            health_bar_bounds=(occupied[name][2] if name in occupied else
                                               unresolved[name][1] if name in unresolved else None),
                            detected_model_bounds=(occupied[name][3] if name in occupied else

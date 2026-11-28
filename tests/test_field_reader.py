@@ -31,7 +31,13 @@ class FieldReaderTests(unittest.TestCase):
         self.assertEqual(len({cell.cell_id for cell in result.cells}), 18)
         camp = next(cell for cell in result.cells if cell.cell_id == 'camp[0,0]')
         self.assertEqual(camp.bounds, (244, 844, 328, 922))
-        self.assertEqual(camp.center, (286, 883))
+        self.assertEqual(camp.center, (287, 953))
+        self.assertEqual(camp.polygon,
+                         ((287, 913), (333, 933), (333, 973),
+                          (287, 993), (241, 973), (241, 933)))
+        lower = next(cell for cell in result.cells if cell.cell_id == 'camp[3,3]')
+        self.assertEqual(lower.center, (612, 1133))
+        self.assertEqual(self.reader.half_boundary_y, 923)
 
     def test_field_geometry_keeps_cell_polygon_and_search_regions_separate(self):
         result = self.reader.read(self.green_field(), phase='deploy')
@@ -44,7 +50,7 @@ class FieldReaderTests(unittest.TestCase):
 
     def test_point_on_shared_cell_edge_is_ambiguous(self):
         # Midpoint of camp[0,0] and camp[0,1], which lies on their bisector.
-        self.assertIsNone(self.reader._cell_at_point((331, 884.5)))
+        self.assertIsNone(self.reader._cell_at_point((333, 953)))
 
     def test_ground_anchor_uses_visible_model_footprint_below_health_bar(self):
         frame = self.green_field()
@@ -89,6 +95,15 @@ class FieldReaderTests(unittest.TestCase):
         self.assertFalse(np.array_equal(annotated, before))
         self.assertTrue(np.array_equal(frame, before))
 
+    def test_geometry_renderer_draws_only_fixed_cell_geometry_on_copy(self):
+        from utils.render_field_geometry import render_field_geometry
+        frame = self.green_field()
+        before = frame.copy()
+        annotated = render_field_geometry(frame, self.reader)
+        self.assertEqual(annotated.shape, frame.shape)
+        self.assertFalse(np.array_equal(annotated, before))
+        self.assertTrue(np.array_equal(frame, before))
+
     def test_green_empty_field_marks_cells_empty(self):
         result = self.reader.read(self.green_field(), phase='deploy')
         self.assertEqual(result.empty_count, 18)
@@ -99,7 +114,7 @@ class FieldReaderTests(unittest.TestCase):
         frame = self.green_field()
         cv2.rectangle(frame, (440, 853), (500, 864), (255, 130, 20), -1)
         cv2.rectangle(frame, (449, 867), (489, 870), (0, 0, 255), -1)
-        cv2.rectangle(frame, (455, 878), (485, 914), (80, 90, 130), -1)
+        cv2.rectangle(frame, (455, 878), (485, 954), (80, 90, 130), -1)
         result = self.reader.read(frame, phase='deploy')
         cells = {cell.cell_id: cell for cell in result.cells}
         self.assertEqual(cells['camp[0,2]'].occupancy, 'occupied')
@@ -110,14 +125,15 @@ class FieldReaderTests(unittest.TestCase):
     def test_one_wide_bar_is_not_counted_in_two_cells(self):
         frame = self.green_field()
         cv2.rectangle(frame, (410, 853), (514, 864), (255, 130, 20), -1)
-        cv2.rectangle(frame, (455, 878), (485, 914), (80, 90, 130), -1)
+        cv2.rectangle(frame, (455, 878), (485, 954), (80, 90, 130), -1)
         result = self.reader.read(frame, phase='deploy')
         self.assertEqual(result.occupied_count, 1)
 
     def test_bar_attached_to_colored_model_still_marks_cell_occupied(self):
         frame = self.green_field()
         cv2.rectangle(frame, (440, 853), (500, 864), (255, 130, 20), -1)
-        cv2.rectangle(frame, (480, 860), (495, 890), (255, 130, 20), -1)
+        cv2.rectangle(frame, (480, 860), (495, 950), (255, 130, 20), -1)
+        cv2.rectangle(frame, (480, 890), (495, 954), (80, 90, 130), -1)
         result = self.reader.read(frame, phase='deploy')
         cell = next(cell for cell in result.cells if cell.cell_id == 'camp[0,2]')
         self.assertEqual(cell.occupancy, 'occupied')
@@ -138,7 +154,7 @@ class FieldReaderTests(unittest.TestCase):
         frame = self.green_field()
         for x in (270, 360):
             cv2.rectangle(frame, (x - 30, 853), (x + 30, 864), (255, 130, 20), -1)
-            cv2.rectangle(frame, (x - 15, 878), (x + 15, 914), (80, 90, 130), -1)
+            cv2.rectangle(frame, (x - 15, 878), (x + 15, 954), (80, 90, 130), -1)
         with patch.object(self.reader, '_template_identity',
                           return_value=('knight', 'field_template', 0.98)):
             result = self.reader.read(frame, phase='deploy')
@@ -255,7 +271,7 @@ class FieldObserverCLITests(unittest.TestCase):
         frame = FieldReaderTests.green_field()
         cv2.rectangle(frame, (430, 853), (465, 864), (255, 130, 20), -1)
         cv2.rectangle(frame, (476, 853), (511, 864), (255, 130, 20), -1)
-        cv2.rectangle(frame, (455, 878), (485, 914), (80, 90, 130), -1)
+        cv2.rectangle(frame, (455, 878), (485, 954), (80, 90, 130), -1)
         reader = FieldReader(field_templates='missing', bench_templates='missing')
         result = reader.read(frame, phase='deploy')
         self.assertEqual(result.occupied_count, 1)
@@ -267,7 +283,7 @@ class FieldObserverCLITests(unittest.TestCase):
 
     def test_ambiguous_small_model_overlap_is_unknown_not_empty(self):
         frame = FieldReaderTests.green_field()
-        cv2.rectangle(frame, (460, 885), (474, 899), (200, 80, 30), -1)
+        cv2.rectangle(frame, (460, 925), (474, 939), (200, 80, 30), -1)
         reader = FieldReader(field_templates='missing', bench_templates='missing')
         result = reader.read(frame, phase='deploy')
         cell = next(cell for cell in result.cells if cell.cell_id == 'camp[0,2]')
@@ -304,7 +320,7 @@ class FieldObserverCLITests(unittest.TestCase):
     def test_red_health_bar_with_model_support_marks_enemy(self):
         frame = FieldReaderTests.green_field()
         cv2.rectangle(frame, (440, 853), (500, 864), (0, 0, 255), -1)
-        cv2.rectangle(frame, (455, 878), (485, 914), (80, 90, 130), -1)
+        cv2.rectangle(frame, (455, 878), (485, 954), (80, 90, 130), -1)
         reader = FieldReader(field_templates='missing', bench_templates='missing')
         result = reader.read(frame, phase='battle')
         cell = next(cell for cell in result.cells if cell.cell_id == 'camp[0,2]')
@@ -314,7 +330,7 @@ class FieldObserverCLITests(unittest.TestCase):
     def test_red_health_bar_during_deploy_is_ambiguous(self):
         frame = FieldReaderTests.green_field()
         cv2.rectangle(frame, (440, 853), (500, 864), (0, 0, 255), -1)
-        cv2.rectangle(frame, (455, 878), (485, 914), (80, 90, 130), -1)
+        cv2.rectangle(frame, (455, 878), (485, 954), (80, 90, 130), -1)
         reader = FieldReader(field_templates='missing', bench_templates='missing')
         result = reader.read(frame, phase='deploy')
         cell = next(cell for cell in result.cells if cell.cell_id == 'camp[0,2]')
