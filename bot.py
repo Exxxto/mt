@@ -84,8 +84,11 @@ def _diagnostics_metadata(args):
         },
         "frame_size": None,
         "parameters": {
-            "diagnostics": bool(args.diagnostics or args.record_frames or getattr(args, "observe_bench", False)),
+            "diagnostics": bool(args.diagnostics or args.record_frames
+                                or getattr(args, "observe_bench", False)
+                                or getattr(args, "observe_field", False)),
             "observe_bench": getattr(args, "observe_bench", False),
+            "observe_field": getattr(args, "observe_field", False),
             "record_frames": bool(args.record_frames),
             "auto_search": not args.no_search,
             "duration_seconds": args.duration,
@@ -102,7 +105,8 @@ def diagnostics_enabled(bot):
 
 
 class MergeTacticsBot:
-    def __init__(self, diagnostics=None, verify_actions=False, max_frame_age_seconds=3.0, observe_bench=False):
+    def __init__(self, diagnostics=None, verify_actions=False, max_frame_age_seconds=3.0,
+                 observe_bench=False, observe_field=False):
         self.diagnostics = diagnostics
         self.adb = ADBController(ADB_PATH)
         self.image_processor = ImageProcessor()
@@ -112,6 +116,9 @@ class MergeTacticsBot:
         if observe_bench and diagnostics and diagnostics.enabled:
             from core.bench_reader import BenchObserver
             self.game_logic.planner.bench_observer = BenchObserver(diagnostics)
+        if observe_field and diagnostics and diagnostics.enabled:
+            from core.field_reader import FieldObserver
+            self.field_observer = FieldObserver(diagnostics)
         self.verify_actions = verify_actions
         self.max_frame_age_seconds = max_frame_age_seconds
         self._current_frame_captured_at = None
@@ -443,6 +450,10 @@ class MergeTacticsBot:
                 phase = self.game_logic.phase(screen)
                 if diagnostics_enabled(self):
                     self.diagnostics.observe_phase(phase, frame_id=self.diagnostics.frame_id(screen))
+            observer = getattr(self, "field_observer", None)
+            if observer is not None and phase in ("deploy", "battle"):
+                observer.observe(screen, phase=phase,
+                                 frame_id=self.diagnostics.frame_id(screen))
             if phase == "deploy":
                 if not self._deploy_played:
                     summary = (self.handle_deploy_phase(screen, self._current_frame_captured_at)
@@ -519,6 +530,8 @@ def main():
                         help="maximum size per diagnostics session in MiB (default: 512)")
     parser.add_argument("--observe-bench", action="store_true",
                         help="observe reserve slots and record diagnostics")
+    parser.add_argument("--observe-field", action="store_true",
+                        help="observe battlefield cells and record diagnostics")
     parser.add_argument("--verify-actions", action="store_true",
                         help="require visual confirmation before updating purchase state")
     parser.add_argument("--max-frame-age", type=positive_seconds, default=3.0,
@@ -547,7 +560,8 @@ def main():
         collection_coverage = json.loads(coverage_path.read_text(encoding="utf-8")) if coverage_path.exists() else {}
 
     diagnostics = None
-    if args.diagnostics or args.record_frames or args.verify_actions or args.observe_bench:
+    if (args.diagnostics or args.record_frames or args.verify_actions
+            or args.observe_bench or args.observe_field):
         try:
             diagnostics = DiagnosticsSession.create(
                 root=args.diagnostics_dir,
@@ -562,15 +576,17 @@ def main():
 
     finish_reason = "normal"
     try:
-        bot = (MergeTacticsBot(diagnostics=diagnostics, observe_bench=True,
-                               verify_actions=args.verify_actions, max_frame_age_seconds=args.max_frame_age)
-               if args.observe_bench and args.verify_actions else
-               MergeTacticsBot(diagnostics=diagnostics, observe_bench=True)
-               if args.observe_bench else
-               MergeTacticsBot(diagnostics=diagnostics, verify_actions=True,
+        bot_options = {}
+        if diagnostics is not None:
+            bot_options["diagnostics"] = diagnostics
+        if args.verify_actions:
+            bot_options.update(verify_actions=True,
                                max_frame_age_seconds=args.max_frame_age)
-               if args.verify_actions else
-               MergeTacticsBot(diagnostics=diagnostics) if diagnostics is not None else MergeTacticsBot())
+        if args.observe_bench:
+            bot_options["observe_bench"] = True
+        if args.observe_field:
+            bot_options["observe_field"] = True
+        bot = MergeTacticsBot(**bot_options)
         if args.collect_dataset:
             from core.dataset_collection import TargetedPurchaseSelector
             bot.game_logic.planner.dataset_selector = TargetedPurchaseSelector(collection_coverage)
