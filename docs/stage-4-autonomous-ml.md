@@ -24,7 +24,16 @@ They are never exported to train or validation.
 `BenchReader` supplies occupancy, template identity, and model boxes. A class label
 is reliable pseudo-labeling only when the occupancy is positive, the template
 score is at least 0.80, and the same identity recurs in the same slot within 12
-frame IDs without an intervening purchase, merge, or sale event. Stars stay null.
+frame IDs without an intervening purchase, merge, or sale event. DINOv2 ViT-S/14
+features ([official model and Apache-2.0 license](https://github.com/facebookresearch/dinov2))
+add a conservative research pass: a candidate must clear 0.80 cosine
+similarity and a 0.06 top-two margin. New labels are promoted only when the same
+prototype agrees across the same slot within the temporal window and no relevant
+purchase, merge, or sale intervenes. A DINO result that conflicts with a reliable
+`BenchReader` label is never promoted. Stars stay null.
+This checkout uses the compact ViT-S/14 encoder and caches its weights and image
+features on D:. DINOv3 was not downloaded; its official materials use a separate
+license agreement ([DINOv3 license](https://github.com/facebookresearch/dinov3/blob/main/LICENSE.md)).
 The pipeline excludes unknown or partial slot crops rather than treating them as
 background. Adjacent unknown/overlapping slots are excluded too.
 Training images are 94×170 crops for one bench slot.
@@ -39,6 +48,25 @@ Each candidate record includes the source frame, session, match, frame and slot
 IDs, bounding box, class, star value, confidence, evidence, algorithm version,
 and review status. `contact` writes local labeled contact sheets with frame IDs,
 coordinates, and scores for visual review.
+
+The pipeline writes `pipeline_losses.json` with the counts dropped at each
+preparation and export stage, including match holdout exclusion, frame selection,
+unsupported classes, neighbor conflicts, and near-duplicate crops. `export.json`
+also records train and validation object counts by class. Training is skipped
+unless all exported classes have at least two validation objects and the dataset
+has gained a new eligible class or 25 train objects since the last export.
+Any future run writes `training_candidate.json` and evaluates it separately; the
+existing `training.json` best-model pointer is preserved. The historical holdout
+is a research benchmark and cannot promote a candidate. Promotion requires
+independent confirmation on future recorded matches.
+
+`embed` writes prototype candidates and deterministic cluster contact sheets to
+the ignored local artifacts directory. Cluster names are not assigned
+automatically. `field-research` separately records screenshots with a blue
+health-bar-like signal in known arena cells and compares their crops to the
+field templates. This is exploratory only: a health-bar color and a visual
+prototype match do not prove unit ownership or identity, so these records never
+become training labels. No star labels are inferred.
 
 ## Environment and commands
 
@@ -62,20 +90,50 @@ Run all data stages and the bounded training/evaluation flow with:
 ```
 
 Individual commands include `audit`, `prepare`, `label`, `validate`, `contact`,
-`train`, `evaluate`, `improve`, and `observe`. `observe` runs on saved recordings
+`embed`, `field-research`, `train`, `evaluate`, `improve`, and `observe`. `observe` runs on saved recordings
 and writes predictions to local diagnostics JSONL; it never changes `RunState` or
 game decisions. Training checkpoints support resumption.
 
 ## Results from this checkout
 
-The pipeline validated 321 reliable template-plus-temporal pseudo-label boxes and
-rejected 297 partially labeled frames. It exported 145 train crops and 19
-validation crops, with 28 train objects and 2 validation objects. Only archer
-and barbarian passed the minimum class support rules. Across those selected
-labels, 60 representative crops from archer, barbarian, and valkyrie were
-visually reviewed; none were rejected. Many crops are near-identical, so 60 is a
-review count, not 60 independent samples. The review summary is in the ignored
-`ml_artifacts/visual_review.json` file.
+The initial BenchReader pass found 321 reliable template-plus-temporal
+pseudo-label boxes. The DINOv2 pass added 22 conservative temporal labels with
+no conflicts against reliable BenchReader identities. It did not assign cluster
+names or infer stars. The final train export still supports only archer and
+barbarian and lacks two validation objects per class, so the data-gain gate skips
+training. `pipeline_losses.json` records why candidates did not reach export;
+among selected train labels, 21 objects across bomber, giant skeleton, knight,
+and valkyrie lacked the minimum class support. Holdout match labels remain
+excluded from training. The export is still 145 train crops and 19 validation
+crops with 28 train objects (14 archer, 14 barbarian) and 2 validation objects
+(both archer); class-balanced validation support is insufficient.
+
+On the separate internal validation proxy, only 3 of 10 BenchReader-trusted
+slots cleared the DINO thresholds; all three recognized identities agreed
+(30% coverage, 100% precision when recognized). This is conservative agreement
+with the existing reader, not manual ground truth. A warmed single-crop CUDA
+inference averaged 6.1 ms and used about 127 MiB peak VRAM in the research
+process. Feature cache reuse measured about 0.09 ms per candidate.
+
+The DINOv2 research evaluation on the fixed holdout recognized 47 of 60 named
+occupied slots correctly, with no wrong identities and 13 unknowns. This is a
+research result on the already-used historical benchmark, not a new independent
+test or a reason to tune thresholds. The common archer/barbarian subset was 26/31
+correct. Occupancy remains evaluated separately against the existing reader.
+The fixed test was used only for comparison after the thresholds and promotion
+rules were fixed. `embedding_evaluation.json` reports DINOv2, YOLO26n, and
+BenchReader identity metrics, including unknowns and common-class metrics.
+
+The field scan found 1,141 own-healthbar-like cell candidates across 234 selected
+non-holdout deployment frames, but none had a field-template similarity at the
+0.80 acceptance threshold. The resulting `field_candidates.jsonl` and contact
+sheet are exploratory records only: zero identity labels, zero verified
+ownership labels, and zero training examples. Purchase event counts are reported
+as context, not treated as spatial identity evidence.
+
+Earlier YOLO26n measurements below are retained as historical context for the
+previous 28-train/2-validation export. The newer export and DINOv2 results above
+supersede them where they cover the same metric.
 
 Training used YOLO26n, 40 requested epochs (early stopping is allowed), seed
 41042, 640-pixel input, batch size 2, and CUDA AMP. The run took 157.4 seconds

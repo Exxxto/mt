@@ -36,14 +36,18 @@ def load_config(path: Path | None = None) -> dict:
     required = {"model", "epochs", "imgsz", "batch", "device", "patience", "seed",
                 "confidence", "label_score_threshold", "temporal_max_gap_frames",
                 "near_duplicate_phash_distance", "max_improve_rounds",
-                "min_train_objects", "min_validation_objects"}
+                "min_train_objects", "min_validation_objects", "embedding_cache_dir",
+                "embedding_min_similarity", "embedding_min_margin", "embedding_batch_size"}
     if set(values) != required:
         raise ValueError("ML config is missing required fields or has unknown fields")
     if (values["epochs"] < 1 or values["imgsz"] < 32 or values["batch"] < 1
             or values["device"] != "cuda:0"
             or not 0 < values["confidence"] < 1
             or not 0 < values["label_score_threshold"] <= 1
-            or values["temporal_max_gap_frames"] < 1):
+            or values["temporal_max_gap_frames"] < 1
+            or not 0 <= values["embedding_min_similarity"] <= 1
+            or not 0 <= values["embedding_min_margin"] <= 2
+            or values["embedding_batch_size"] < 1):
         raise ValueError("ML config contains invalid training or label thresholds")
     return values
 
@@ -68,6 +72,74 @@ def training_action(previous: dict | None, dataset_hash: str, epochs: int,
     if has_last:
         return "resume"
     return "fresh"
+
+
+def should_train_for_data_gain(current: dict, previous: dict | None,
+                               min_added: int = 25,
+                               min_validation_per_class: int = 2) -> bool:
+    """Train only on enough supported data, with validation coverage for every class."""
+    classes = set(current.get("classes", []))
+    validation = current.get("validation_class_counts", {})
+    if (not classes or current.get("train_objects", 0) < load_config()["min_train_objects"]
+            or any(validation.get(name, 0) < min_validation_per_class for name in classes)):
+        return False
+    if previous is None:
+        return True
+    new_classes = classes - set(previous.get("classes", []))
+    added_examples = current.get("train_objects", 0) - previous.get("train_objects", 0)
+    return bool(new_classes or added_examples >= min_added)
+
+
+def identity_metrics(truths: list[str | None], predictions: list[str | None],
+                     supported_classes: set[str] | None = None) -> dict:
+    """Count identity matches, confusions, unknowns, and optional common-class performance."""
+    if len(truths) != len(predictions):
+        raise ValueError("truth and prediction counts must match")
+    supported_classes = supported_classes or set()
+    named = [(truth, pred) for truth, pred in zip(truths, predictions) if truth is not None]
+    correct = sum(truth == pred for truth, pred in named)
+    wrong = sum(pred is not None and truth != pred for truth, pred in named)
+    missed = sum(pred is None for _, pred in named)
+    false_unknown = sum(truth is None and pred is not None
+                        for truth, pred in zip(truths, predictions))
+    shared = [(truth, pred) for truth, pred in named if truth in supported_classes]
+    predicted = sum(pred is not None for pred in predictions)
+    precision = correct / max(1, predicted)
+    recall = correct / max(1, len(named))
+    shared_correct = sum(truth == pred for truth, pred in shared)
+    shared_predictions = sum(pred in supported_classes for pred in predictions)
+    shared_false_positive = sum(pred in supported_classes and truth != pred
+                                 for truth, pred in zip(truths, predictions))
+    shared_false_negative = sum(truth in supported_classes and pred != truth
+                                 for truth, pred in zip(truths, predictions))
+    shared_precision = shared_correct / max(1, shared_predictions)
+    shared_recall = shared_correct / max(1, len(shared))
+    return {"correct": correct, "wrong": wrong, "missed": missed,
+            "named_truth": len(named), "predicted": predicted,
+            "false_recognition_on_unknown_truth": false_unknown,
+            "precision": precision, "recall": recall,
+            "accuracy_all_named_truth": recall,
+            "shared_class_truth_count": len(shared), "shared_class_correct": shared_correct,
+            "shared_class_accuracy": shared_recall,
+            "shared_class_predictions": shared_predictions,
+            "shared_class_false_positive": shared_false_positive,
+            "shared_class_false_negative": shared_false_negative,
+            "shared_class_precision": shared_precision,
+            "shared_class_recall": shared_recall,
+            "shared_class_f1": 2 * shared_precision * shared_recall
+            / max(1e-12, shared_precision + shared_recall)}
+
+
+def field_research_candidate(metadata: dict, cell_name: str, prototype_class: str | None,
+                             similarity: float, blue_pixels: int) -> dict:
+    """Record field evidence as exploratory only; heuristics cannot assert identity or ownership."""
+    return {**metadata, "field_cell": cell_name,
+            "nearest_prototype_candidate": prototype_class,
+            "prototype_similarity": similarity,
+            "blue_healthbar_pixels": blue_pixels,
+            "ownership_verified": False,
+            "identity_label": None,
+            "status": "exploratory_unknown"}
 
 
 def sha256_file(path: Path) -> str:
@@ -176,12 +248,16 @@ def is_reliable_label(label: dict, width: int, height: int) -> bool:
     if not (0 <= x1 < x2 <= width and 0 <= y1 < y2 <= height):
         return False
     evidence = set(label.get("evidence") or [])
+    source = label.get("source")
+    required_evidence = ({"occupied_slot", "template_embedding", "prototype_margin",
+                         "same_identity_neighbor"} if source == "dino_template_temporal" else
+                        {"occupied_slot", "same_identity_neighbor"})
     return (
-        label.get("source") == "bench_reader"
+        source in {"bench_reader", "dino_template_temporal"}
         and label.get("status") == "reliable_pseudo"
         and isinstance(label.get("class_name"), str)
         and label.get("score", 0) >= load_config()["label_score_threshold"]
-        and {"occupied_slot", "same_identity_neighbor"}.issubset(evidence)
+        and required_evidence.issubset(evidence)
         and label.get("stars") is None
     )
 
@@ -238,6 +314,135 @@ def slot_crop(image, slot_index: int):
         raise ValueError("slot index must be from 0 to 4")
     x0 = 160 + 94 * slot_index
     return image[1190:1360, x0:x0 + 94], (x0, 1190)
+
+
+def summarize_pipeline_losses(manifest: list[dict], labels: list[dict],
+                             fixed_test_groups: set[str] | None = None,
+                             min_examples: int = 12, min_matches: int = 2,
+                             export_skips: dict | None = None) -> dict:
+    """Account for frame, label, class-support, and export filters without mixing holdouts."""
+    fixed_test_groups = fixed_test_groups or set()
+    joined = collections.Counter(row.get("split", "unknown") for row in manifest)
+    selected = collections.Counter(row.get("split", "unknown") for row in manifest
+                                   if row.get("selected"))
+    selected_frame_keys = {(row.get("session_id"), row.get("match_id"), row.get("frame_id"))
+                           for row in manifest if row.get("selected")}
+    label_status = collections.defaultdict(collections.Counter)
+    reliable_selected = collections.Counter()
+    reliable_unselected = collections.Counter()
+    reliable = collections.Counter()
+    matches = collections.defaultdict(set)
+    holdout_labels = 0
+    for row in labels:
+        split = row.get("split", "unknown")
+        label_status[split][row.get("status", "unknown")] += 1
+        if row.get("status") != "reliable_pseudo":
+            continue
+        group = f"{row.get('session_id')}/{row.get('match_id')}"
+        frame_key = (row.get("session_id"), row.get("match_id"), row.get("frame_id"))
+        is_selected = frame_key in selected_frame_keys
+        (reliable_selected if is_selected else reliable_unselected)[split] += 1
+        if split == "test" or group in fixed_test_groups:
+            holdout_labels += 1
+            continue
+        if split == "train" and is_selected and row.get("class_name"):
+            name = row["class_name"]
+            reliable[name] += 1
+            matches[name].add(group)
+    eligible = sorted(name for name, count in reliable.items()
+                      if count >= min_examples and len(matches[name]) >= min_matches)
+    excluded = {name: count for name, count in sorted(reliable.items())
+                if name not in eligible}
+    return {
+        "frames": {"joined": sum(joined.values()), "joined_by_split": dict(joined),
+                   "selected": sum(selected.values()), "selected_by_split": dict(selected),
+                   "deduplicated": sum(joined.values()) - sum(selected.values())},
+        "labels": {"by_split_and_status": {split: dict(counts)
+                                            for split, counts in sorted(label_status.items())},
+                   "reliable_by_split": {split: counts.get("reliable_pseudo", 0)
+                                         for split, counts in sorted(label_status.items())},
+                   "reliable_selected_by_split": dict(sorted(reliable_selected.items())),
+                   "reliable_unselected_by_split": dict(sorted(reliable_unselected.items())),
+                   "reliable_train_by_class": dict(sorted(reliable.items())),
+                   "reliable_train_by_class_match_count": {
+                       name: len(matches[name]) for name in sorted(matches)}},
+        "class_filter": {"min_examples": min_examples, "min_matches": min_matches,
+                         "eligible": eligible, "excluded_train_labels": sum(excluded.values()),
+                         "excluded_by_class": excluded},
+        "historical_test_labels": holdout_labels,
+        "export_skips": dict(sorted((export_skips or {}).items())),
+    }
+
+
+def promote_embedding_labels(candidates: list[dict], events_by_session: dict[str, list[dict]],
+                             max_gap: int = 12,
+                             fixed_test_groups: set[str] | None = None) -> list[dict]:
+    """Keep only high-margin template matches confirmed in the same uninterrupted slot."""
+    fixed_test_groups = fixed_test_groups or FIXED_TEST_MATCHES
+    by_slot = collections.defaultdict(list)
+    for row in candidates:
+        if row.get("prototype_class"):
+            by_slot[(row.get("session_id"), row.get("match_id"), row.get("slot"))].append(row)
+    promoted = []
+    for row in candidates:
+        class_name = row.get("prototype_class")
+        group = f"{row.get('session_id')}/{row.get('match_id')}"
+        if (not class_name or row.get("split") not in {"train", "validation"}
+                or group in fixed_test_groups or row.get("occupancy") != "occupied"
+                or row.get("bench_status") == "reliable_pseudo"
+                or row.get("prototype_score", 0) < load_config()["embedding_min_similarity"]
+                or row.get("prototype_margin", 0) < load_config()["embedding_min_margin"]
+                or not isinstance(row.get("bbox"), list) or len(row["bbox"]) != 4
+                or (row.get("bench_class") and row["bench_class"] != class_name)):
+            continue
+        session_id, match_id, slot = row["session_id"], row["match_id"], row["slot"]
+        events = events_by_session.get(session_id)
+        if events is None:
+            continue
+        neighbor = next((other for other in by_slot[(session_id, match_id, slot)]
+                         if other is not row and other.get("prototype_class") == class_name
+                         and other["frame_id"] != row["frame_id"]
+                         and abs(other["frame_id"] - row["frame_id"]) <= max_gap
+                         and not crosses_transaction_boundary(
+                             events, match_id, row["frame_id"], other["frame_id"])), None)
+        if neighbor is None:
+            continue
+        promoted.append({
+            "session_id": session_id, "match_id": match_id, "frame_id": row["frame_id"],
+            "split": row["split"], "image": row["image"], "slot": slot,
+            "bbox": row.get("bbox"), "class_name": class_name, "stars": None,
+            "source": "dino_template_temporal", "status": "reliable_pseudo",
+            "score": row["prototype_score"], "occupancy": "occupied",
+            "evidence": ["occupied_slot", "template_embedding", "prototype_margin",
+                         "same_identity_neighbor"],
+            "algorithm_version": "dinov2-template-v1",
+            "prototype_margin": row["prototype_margin"],
+        })
+    return promoted
+
+
+def merge_embedding_labels(frames: list[dict], labels: list[dict],
+                           fixed_test_groups: set[str] | None = None) -> list[dict]:
+    """Apply verified DINO labels to eligible slots without touching tests or unknown slots."""
+    fixed_test_groups = fixed_test_groups or FIXED_TEST_MATCHES
+    by_slot = {(row["session_id"], row["match_id"], row["frame_id"], row["slot"]): row
+               for row in labels if row.get("status") == "reliable_pseudo"}
+    for frame in frames:
+        group = _group_key(frame)
+        if frame.get("split") not in {"train", "validation"} or group in fixed_test_groups:
+            continue
+        for slot in frame.get("slots", []):
+            label = by_slot.get((frame["session_id"], frame["match_id"],
+                                 frame["frame_id"], slot["slot"]))
+            if (not label or slot.get("occupancy") != "occupied"
+                    or slot.get("status") == "reliable_pseudo"
+                    or (slot.get("class_name") and slot["class_name"] != label["class_name"])):
+                continue
+            slot.update({"class_name": label["class_name"], "status": "reliable_pseudo",
+                         "source": label["source"], "score": label["score"],
+                         "evidence": label["evidence"],
+                         "algorithm_version": label["algorithm_version"]})
+    return frames
 
 
 def _hamming(left: int, right: int) -> int:
@@ -298,6 +503,18 @@ def audit() -> dict:
     }
     ARTIFACTS.mkdir(parents=True, exist_ok=True)
     (ARTIFACTS / "audit.json").write_text(json.dumps(result, indent=2), encoding="utf-8")
+    loss_labels = _load_jsonl(ARTIFACTS / "labels.jsonl")
+    loss_labels.extend(_load_jsonl(ARTIFACTS / "embedding_labels.jsonl"))
+    loss_report = summarize_pipeline_losses(
+        _load_jsonl(ARTIFACTS / "manifest.jsonl"), loss_labels,
+        FIXED_TEST_MATCHES,
+        min_examples=load_config()["min_train_objects"],
+        min_matches=2,
+        export_skips=(json.loads((ARTIFACTS / "export.json").read_text(encoding="utf-8"))
+                      .get("skipped_frames", {}) if (ARTIFACTS / "export.json").exists() else {}),
+    )
+    (ARTIFACTS / "pipeline_losses.json").write_text(
+        json.dumps(loss_report, indent=2, ensure_ascii=False), encoding="utf-8")
     print(json.dumps(result, indent=2, ensure_ascii=False))
     return result
 
@@ -372,6 +589,7 @@ def label() -> list[dict]:
     for row in rows:
         if row["phase"] != "deploy":
             continue
+        event_cache.setdefault(row["session_id"], _read_events(Path(row["session_dir"])))
         cached = cached_frames.get((row["path"], row.get("sha256")))
         if cached:
             raw.append({**cached, "split": row["split"], "selected": row["selected"]})
@@ -380,7 +598,6 @@ def label() -> list[dict]:
         if image is None:
             continue
         observation = reader.read(image, row["frame_id"])
-        event_cache.setdefault(row["session_id"], _read_events(Path(row["session_dir"])))
         raw.append({**row, "algorithm_version": ALGORITHM_VERSION,
                     "image_width": image.shape[1], "image_height": image.shape[0],
                     "slots": [{
@@ -450,7 +667,10 @@ def label() -> list[dict]:
 
 def validate() -> dict:
     labels = _load_jsonl(ARTIFACTS / "labels.jsonl")
+    embedding_labels = _load_jsonl(ARTIFACTS / "embedding_labels.jsonl")
+    labels.extend(embedding_labels)
     frames = _load_jsonl(ARTIFACTS / "frames_labeled.jsonl")
+    merge_embedding_labels(frames, embedding_labels)
     split_groups = collections.defaultdict(set)
     for row in frames:
         split_groups[_group_key(row)].add(row["split"])
@@ -524,6 +744,7 @@ def contact_sheets(page_size: int = 20) -> int:
 def export_dataset(min_examples: int = 12) -> dict:
     validate()
     frames = _load_jsonl(ARTIFACTS / "frames_labeled.jsonl")
+    merge_embedding_labels(frames, _load_jsonl(ARTIFACTS / "embedding_labels.jsonl"))
     supported = collections.Counter()
     groups = collections.defaultdict(set)
     for frame in frames:
@@ -551,7 +772,13 @@ def export_dataset(min_examples: int = 12) -> dict:
     crop_hashes = collections.defaultdict(list)
     for frame in frames:
         split = frame["split"]
-        if split not in {"train", "validation"} or not frame["selected"]:
+        if split == "test":
+            skipped["fixed_test_holdout_slots"] += len(frame["slots"])
+            continue
+        if split not in {"train", "validation"}:
+            continue
+        if not frame["selected"]:
+            skipped["unselected_frame_slots"] += len(frame["slots"])
             continue
         image = cv2.imread(frame["path"])
         if image is None:
@@ -562,10 +789,13 @@ def export_dataset(min_examples: int = 12) -> dict:
                 skipped["unknown_occupancy"] += 1
                 continue
             is_positive = slot["occupancy"] == "occupied"
-            if is_positive and (slot["status"] != "reliable_pseudo"
-                                or slot["class_name"] not in class_to_id or not slot["bbox"]):
-                skipped["unlabeled_occupied"] += 1
-                continue
+            if is_positive:
+                if slot["status"] != "reliable_pseudo" or not slot["bbox"]:
+                    skipped["unlabeled_occupied"] += 1
+                    continue
+                if slot["class_name"] not in class_to_id:
+                    skipped["class_support_filtered_objects"] += 1
+                    continue
             x0 = 160 + 94 * slot["slot"]
             x1 = x0 + 94
             # Never turn a neighboring unknown/partially visible unit into background.
@@ -586,14 +816,16 @@ def export_dataset(min_examples: int = 12) -> dict:
                     contaminated = True
                     break
             if contaminated:
-                skipped["neighbor_overlap_or_unknown"] += 1
+                skipped["reliable_object_neighbor_conflicts" if is_positive
+                        else "empty_slot_neighbor_conflicts"] += 1
                 continue
             crop, _ = slot_crop(image, slot["slot"])
             identity = slot["class_name"] if is_positive else "empty"
             dedupe_key = (split, _group_key(frame), slot["slot"], identity)
             perceptual = _phash(crop)
             if any(_hamming(perceptual, prior) == 0 for prior in crop_hashes[dedupe_key]):
-                skipped["near_duplicate_slot_crop"] += 1
+                skipped["duplicate_labeled_objects" if is_positive
+                        else "duplicate_empty_slots"] += 1
                 continue
             crop_hashes[dedupe_key].append(perceptual)
             stem = f"{frame['session_id']}_{frame['match_id']}_{frame['frame_id']:06d}_s{slot['slot']}"
@@ -603,7 +835,7 @@ def export_dataset(min_examples: int = 12) -> dict:
             if is_positive:
                 bx1, by1, bx2, by2 = slot["bbox"]
                 if bx1 < x0 or bx2 > x1 or by1 < 1190 or by2 > 1360:
-                    skipped["bbox_outside_slot_crop"] += 1
+                    skipped["bbox_outside_slot_crop_objects"] += 1
                     continue
                 cx, cy = ((bx1 + bx2) / 2 - x0) / 94, ((by1 + by2) / 2 - 1190) / 170
                 width, height = (bx2 - bx1) / 94, (by2 - by1) / 170
@@ -632,9 +864,17 @@ def export_dataset(min_examples: int = 12) -> dict:
                         "supported_by_model": name in class_to_id,
                         "stars_supported": False, "field_supported": False})
     (ARTIFACTS / "class_catalog.json").write_text(json.dumps(catalog, indent=2), encoding="utf-8")
+    train_class_counts = collections.Counter(
+        row["class_name"] for row in rows_out if row["split"] == "train" and row["objects"])
+    validation_class_counts = collections.Counter(
+        row["class_name"] for row in rows_out if row["split"] == "validation" and row["objects"])
+    empty_examples = collections.Counter(row["split"] for row in rows_out if not row["objects"])
     summary = {"classes": classes, "class_count": len(classes), "images": dict(exported),
                "train_objects": sum(row["objects"] for row in rows_out if row["split"] == "train"),
                "validation_objects": sum(row["objects"] for row in rows_out if row["split"] == "validation"),
+               "train_class_counts": dict(train_class_counts),
+               "validation_class_counts": dict(validation_class_counts),
+               "empty_slot_examples": dict(empty_examples),
                "skipped_frames": dict(skipped), "dataset": str(dataset)}
     (ARTIFACTS / "export.json").write_text(json.dumps(summary, indent=2), encoding="utf-8")
     print(json.dumps(summary, indent=2))
@@ -676,15 +916,22 @@ def train(epochs: int | None = None, resume: bool = True) -> dict:
         raise RuntimeError("Install the pinned ML requirements in .venv-ml first") from exc
     provenance = ARTIFACTS / "dataset" / "provenance.jsonl"
     dataset_hash = sha256_file(provenance)
-    summary_path = ARTIFACTS / "training.json"
+    summary_path = ARTIFACTS / "training_candidate.json"
+    best_summary_path = ARTIFACTS / "training.json"
     pending_path = ARTIFACTS / "training_pending.json"
-    previous = None
-    if summary_path.exists():
-        previous = json.loads(summary_path.read_text(encoding="utf-8"))
+    previous = (json.loads(best_summary_path.read_text(encoding="utf-8"))
+                if best_summary_path.exists() else None)
+    prior_candidate = (json.loads(summary_path.read_text(encoding="utf-8"))
+                       if summary_path.exists() else None)
     pending = json.loads(pending_path.read_text(encoding="utf-8")) if pending_path.exists() else None
     training_fingerprint = hashlib.sha256(
         (dataset_hash + json.dumps({**config, "epochs": epochs}, sort_keys=True)).encode()
     ).hexdigest()
+    if (prior_candidate
+            and prior_candidate.get("training_fingerprint") == training_fingerprint
+            and Path(prior_candidate.get("best_weights", "")).exists()):
+        print("Training already completed for this dataset/configuration; reusing its candidate checkpoint.")
+        return prior_candidate
     if pending and pending.get("training_fingerprint") == training_fingerprint and resume:
         version = pending["iteration"]
         run_name = pending["run_name"]
@@ -693,7 +940,9 @@ def train(epochs: int | None = None, resume: bool = True) -> dict:
         can_resume = last.exists()
         starting_weights = previous.get("best_weights") if previous else None
     else:
-        version = int(previous.get("iteration", 1)) + 1 if previous else 1
+        prior_iteration = max((previous or {}).get("iteration", 0),
+                              (prior_candidate or {}).get("iteration", 0))
+        version = prior_iteration + 1
         run_name = "bench-yolo26n" if version == 1 else f"bench-yolo26n-v{version}"
         run_dir = ARTIFACTS / "runs" / run_name
         last = run_dir / "weights" / "last.pt"
@@ -738,7 +987,7 @@ def train(epochs: int | None = None, resume: bool = True) -> dict:
     return summary
 
 
-def evaluate(model_path: Path | None = None) -> dict:
+def evaluate(model_path: Path | None = None, output_path: Path | None = None) -> dict:
     import torch
     from ultralytics import YOLO
     from core.bench_reader import BenchReader
@@ -766,6 +1015,7 @@ def evaluate(model_path: Path | None = None) -> dict:
     confusion = collections.Counter()
     per_class = collections.defaultdict(collections.Counter)
     timings = []
+    identity_truths, yolo_identity_predictions, bench_identity_predictions = [], [], []
     warmup_frame = fixture["frames"][0]
     warmup_image = cv2.imread(str(session / "frames" / f"{warmup_frame['frame_id']:06d}.png"))
     warmup_crop, _ = slot_crop(warmup_image, 0)
@@ -814,6 +1064,9 @@ def evaluate(model_path: Path | None = None) -> dict:
                 elif pred == class_name:
                     per_class[class_name]["fp"] += 1
             old = observation.slots[index]
+            identity_truths.append(truth.get("unit_name") if positive else None)
+            yolo_identity_predictions.append(pred)
+            bench_identity_predictions.append(old.unit_name)
             old_positive = old.occupancy == "occupied"
             baseline["tp"] += positive and old_positive
             baseline["fp"] += not positive and old_positive
@@ -834,6 +1087,11 @@ def evaluate(model_path: Path | None = None) -> dict:
         "holdout": fixture["session_id"], "holdout_matches": sorted({f["match_id"] for f in fixture["frames"]}),
         "frames": len(fixture["frames"]), "model": str(model_path),
         "yolo26n_slot_metrics": metrics(counts), "bench_reader_slot_metrics": metrics(baseline),
+        "yolo26n_identity_metrics": identity_metrics(identity_truths, yolo_identity_predictions,
+                                                       {"archer", "barbarian"}),
+        "bench_reader_identity_metrics": identity_metrics(identity_truths, bench_identity_predictions,
+                                                            {"archer", "barbarian"}),
+        "shared_classes": ["archer", "barbarian"],
         "class_names": class_names,
         "confusion_matrix": {"rows_and_columns": class_names + ["missed", "out_of_scope", "unlabeled_truth", "empty"],
                              "counts": {f"{row}->{column}": count
@@ -850,8 +1108,121 @@ def evaluate(model_path: Path | None = None) -> dict:
         "mAP_note": "No independent per-object test boxes exist; mAP is intentionally not reported.",
         "stars_accuracy": None, "stars_note": "No visually verified star labels are available.",
     }
-    (ARTIFACTS / "evaluation.json").write_text(json.dumps(report, indent=2), encoding="utf-8")
+    embedding_report = evaluate_embeddings()
+    report["dino_prototype_identity_metrics"] = embedding_report["identity_metrics"]
+    report["dino_prototype_per_class"] = embedding_report["per_class"]
+    report["hybrid_benchreader_occupancy_metrics"] = metrics(baseline)
+    report["hybrid_identity_metrics"] = embedding_report["identity_metrics"]
+    report["dino_prototype_shared_class_metrics"] = embedding_report["identity_metrics"]["shared_class_accuracy"]
+    report["hybrid_shared_classes"] = embedding_report["shared_classes"]
+    report["dino_unknown_count"] = embedding_report["unknown_count"]
+    report["dino_false_recognition_on_unknown_truth"] = \
+        embedding_report["identity_metrics"]["false_recognition_on_unknown_truth"]
+    report["dino_mean_inference_ms"] = embedding_report["mean_inference_ms"]
+    report["dino_peak_vram_bytes"] = embedding_report["peak_vram_bytes"]
+    report["dino_report"] = str(ARTIFACTS / "embedding_evaluation.json")
+    (output_path or ARTIFACTS / "evaluation.json").write_text(
+        json.dumps(report, indent=2), encoding="utf-8")
     print(json.dumps(report, indent=2))
+    return report
+
+
+def evaluate_embeddings() -> dict:
+    """Compare fixed-template DINO identity once on the existing research holdout."""
+    import torch
+    from core.bench_reader import BenchReader
+    from utils.ml_embeddings import (benchmark_inference, cosine_margin_match,
+                                     extract_embeddings, load_template_references,
+                                     prototype_scores)
+
+    fixture = json.loads(HOLDOUT.read_text(encoding="utf-8"))
+    session_suffix = fixture["session_id"].removeprefix("session-")
+    session = next(path for path in RECORDINGS.iterdir()
+                   if path.name.endswith(f"session-{session_suffix}"))
+    config = load_config()
+    cache_dir = Path(config["embedding_cache_dir"])
+    refs, ref_classes, _ = load_template_references(
+        [ROOT / "templates" / "bench", ROOT / "templates" / "field"], cache_dir)
+    bench = BenchReader()
+    rows, crops = [], []
+    occupancy = collections.Counter()
+    for frame in fixture["frames"]:
+        image_path = session / "frames" / f"{frame['frame_id']:06d}.png"
+        image = cv2.imread(str(image_path))
+        if image is None:
+            raise FileNotFoundError(image_path)
+        observation = bench.read(image, frame["frame_id"])
+        for index, truth in enumerate(frame["slots"]):
+            positive = truth["occupancy"] == "occupied"
+            old_positive = observation.slots[index].occupancy == "occupied"
+            occupancy["tp"] += positive and old_positive
+            occupancy["fp"] += not positive and old_positive
+            occupancy["fn"] += positive and not old_positive
+            if not positive:
+                continue
+            crop = None
+            box = observation.slots[index].unit_box
+            if box:
+                bx, by, bw, bh = map(int, box)
+                margin = max(6, int(max(bw, bh) * 0.08))
+                x1, y1 = max(0, bx - margin), max(0, by - margin)
+                x2, y2 = min(image.shape[1], bx + bw + margin), min(image.shape[0], by + bh + margin)
+                if x1 < x2 and y1 < y2:
+                    crop = image[y1:y2, x1:x2]
+            if crop is None:
+                crop, _ = slot_crop(image, index)
+            crops.append(crop)
+            rows.append({"truth": truth.get("unit_name"), "bench_class": observation.slots[index].unit_name})
+    started = time.perf_counter()
+    vectors = extract_embeddings(crops, cache_dir, config["embedding_batch_size"])
+    score_rows = prototype_scores(vectors, refs, ref_classes)
+    predictions = [cosine_margin_match(score, config["embedding_min_similarity"],
+                                       config["embedding_min_margin"])[0]
+                   for score in score_rows]
+    runtime = time.perf_counter() - started
+    inference = benchmark_inference(crops[0], cache_dir)
+    truths = [row["truth"] for row in rows]
+    all_truths, all_predictions = [], []
+    prediction_index = 0
+    for frame in fixture["frames"]:
+        for truth in frame["slots"]:
+            if truth["occupancy"] == "occupied":
+                all_truths.append(truth.get("unit_name"))
+                all_predictions.append(predictions[prediction_index])
+                prediction_index += 1
+            else:
+                all_truths.append(None)
+                all_predictions.append(None)
+    metrics_report = identity_metrics(all_truths, all_predictions, {"archer", "barbarian"})
+    per_class = collections.defaultdict(collections.Counter)
+    for truth, prediction in zip(truths, predictions):
+        per_class[truth or "unlabeled_truth"][prediction or "unknown"] += 1
+    precision = occupancy["tp"] / max(1, occupancy["tp"] + occupancy["fp"])
+    recall = occupancy["tp"] / max(1, occupancy["tp"] + occupancy["fn"])
+    report = {
+        "benchmark": "historical research holdout; fixed similarity thresholds selected on development data",
+        "holdout_matches": sorted({frame["match_id"] for frame in fixture["frames"]}),
+        "frames": len(fixture["frames"]), "occupied_slots": len(rows),
+        "occupancy_metrics_benchreader": {**dict(occupancy), "precision": precision,
+                                          "recall": recall,
+                                          "f1": 2 * precision * recall / max(1e-12, precision + recall)},
+        "identity_metrics": metrics_report,
+        "per_class": {name: dict(values) for name, values in sorted(per_class.items())},
+        "shared_classes": ["archer", "barbarian"],
+        "unknown_count": sum(pred is None for pred in predictions),
+        "predicted_classes": sorted({pred for pred in predictions if pred}),
+        "template_classes": sorted(set(ref_classes)), "template_class_count": len(set(ref_classes)),
+        "runtime_seconds": runtime,
+        "mean_inference_ms": inference["mean_ms"],
+        "peak_vram_bytes": max(inference["peak_vram_bytes"],
+                                int(torch.cuda.max_memory_allocated()) if torch.cuda.is_available() else 0),
+        "inference_device": inference["device"],
+        "thresholds": {"minimum_similarity": config["embedding_min_similarity"],
+                       "minimum_margin": config["embedding_min_margin"]},
+        "stars_accuracy": None, "stars_note": "The fixture contains no verified star labels.",
+    }
+    (ARTIFACTS / "embedding_evaluation.json").write_text(
+        json.dumps(report, indent=2, ensure_ascii=False), encoding="utf-8")
     return report
 
 
@@ -924,17 +1295,320 @@ def observe(model_path: Path | None = None) -> int:
     return len(records)
 
 
+def embedding_research(max_clusters: int = 24, representatives_per_cluster: int = 12) -> dict:
+    """Compare one DINOv2 encoder with existing templates on non-holdout bench crops."""
+    import torch
+    from utils.ml_embeddings import (benchmark_inference, cosine_margin_match, extract_embeddings,
+                                     load_template_references, prototype_scores)
+
+    if max_clusters < 1 or representatives_per_cluster < 1:
+        raise ValueError("cluster and representative counts must be positive")
+    config = load_config()
+    cache_dir = Path(config["embedding_cache_dir"])
+    frames = _load_jsonl(ARTIFACTS / "frames_labeled.jsonl")
+    template_vectors, template_classes, template_paths = load_template_references(
+        [ROOT / "templates" / "bench", ROOT / "templates" / "field"], cache_dir)
+    candidates = []
+    crops = []
+    for frame in frames:
+        if frame.get("split") not in {"train", "validation"} or not frame.get("selected"):
+            continue
+        if _group_key(frame) in FIXED_TEST_MATCHES:
+            continue
+        image = cv2.imread(frame["path"])
+        if image is None:
+            continue
+        for slot in frame.get("slots", []):
+            if slot.get("occupancy") != "occupied":
+                continue
+            crop, _ = slot_crop(image, int(slot["slot"]))
+            box = slot.get("bbox")
+            if isinstance(box, list) and len(box) == 4:
+                bx1, by1, bx2, by2 = map(int, box)
+                margin = max(6, int(max(bx2 - bx1, by2 - by1) * 0.08))
+                x1, y1 = max(0, bx1 - margin), max(0, by1 - margin)
+                x2, y2 = min(image.shape[1], bx2 + margin), min(image.shape[0], by2 + margin)
+                if x1 < x2 and y1 < y2:
+                    crop = image[y1:y2, x1:x2]
+            candidates.append({
+                "session_id": frame["session_id"], "match_id": frame["match_id"],
+                "session_dir": frame["session_dir"],
+                "frame_id": frame["frame_id"], "slot": slot["slot"],
+                "split": frame["split"], "bench_class": slot.get("class_name"),
+                "bench_status": slot.get("status"), "bench_score": slot.get("recognition_score"),
+                "occupancy": slot["occupancy"], "image": frame["path"],
+                "bbox": slot.get("bbox"),
+            })
+            crops.append(crop)
+    if not crops:
+        raise RuntimeError("No selected occupied non-holdout slot crops are available")
+    if torch.cuda.is_available():
+        torch.cuda.reset_peak_memory_stats()
+    started = time.perf_counter()
+    crop_vectors = extract_embeddings(crops, cache_dir, config["embedding_batch_size"])
+    template_scores = prototype_scores(template_vectors, template_vectors, template_classes)
+    scores = prototype_scores(crop_vectors, template_vectors, template_classes)
+    elapsed = time.perf_counter() - started
+    inference = benchmark_inference(crops[0], cache_dir)
+    for row, score in zip(candidates, scores):
+        name, best_score, margin = cosine_margin_match(
+            score, config["embedding_min_similarity"], config["embedding_min_margin"])
+        row.update({"prototype_class": name, "prototype_score": best_score,
+                    "prototype_margin": margin,
+                    "top_classes": sorted(score.items(), key=lambda item: item[1], reverse=True)[:3]})
+    _write_jsonl(ARTIFACTS / "embedding_candidates.jsonl", candidates)
+    event_cache = {}
+    for row in candidates:
+        event_cache.setdefault(row["session_id"], _read_events(Path(row["session_dir"])))
+    promoted = promote_embedding_labels(
+        candidates, event_cache, load_config()["temporal_max_gap_frames"])
+    _write_jsonl(ARTIFACTS / "embedding_labels.jsonl", promoted)
+
+    # This comparison uses only the match-level development validation split.
+    validation = [row for row in candidates
+                  if row["split"] == "validation" and row["bench_status"] == "reliable_pseudo"
+                  and row.get("bench_class")]
+    correct = sum(row["prototype_class"] == row["bench_class"] for row in validation)
+    recognized = sum(row["prototype_class"] is not None for row in validation)
+    confusions = collections.Counter(
+        f"{row['bench_class']}->{row['prototype_class'] or 'unknown'}" for row in validation)
+
+    # K-means groups visual neighbors without giving those clusters identities.
+    cluster_count = min(max_clusters, len(candidates))
+    if cluster_count > 1:
+        cv2.setRNGSeed(config["seed"])
+        criteria = (cv2.TERM_CRITERIA_EPS + cv2.TERM_CRITERIA_MAX_ITER, 40, 1e-4)
+        _, assignments, centers = cv2.kmeans(
+            crop_vectors.astype(np.float32), cluster_count, None, criteria, 3,
+            cv2.KMEANS_PP_CENTERS)
+        cluster_ids = assignments.reshape(-1)
+    else:
+        centers = crop_vectors.astype(np.float32)
+        cluster_ids = np.zeros(len(candidates), dtype=np.int32)
+    cluster_dir = ARTIFACTS / "embedding_clusters"
+    cluster_dir.mkdir(parents=True, exist_ok=True)
+    for old in cluster_dir.glob("cluster_*.jpg"):
+        old.unlink()
+    cluster_report = []
+    for cluster_id in range(cluster_count):
+        indices = np.flatnonzero(cluster_ids == cluster_id).tolist()
+        if not indices:
+            continue
+        center = centers[cluster_id]
+        remaining = set(indices)
+        representatives = [min(indices, key=lambda i: float(np.linalg.norm(crop_vectors[i] - center)))]
+        remaining.remove(representatives[0])
+        while remaining and len(representatives) < representatives_per_cluster:
+            chosen = max(remaining, key=lambda i: min(
+                float(np.linalg.norm(crop_vectors[i] - crop_vectors[prior]))
+                for prior in representatives))
+            representatives.append(chosen)
+            remaining.remove(chosen)
+        tile_w, tile_h, caption_h, columns = 220, 180, 58, 4
+        rows_count = math.ceil(len(representatives) / columns)
+        sheet = np.full((rows_count * (tile_h + caption_h), columns * tile_w, 3),
+                        245, dtype=np.uint8)
+        member_predictions = collections.Counter()
+        for position, index in enumerate(representatives):
+            row = candidates[index]
+            member_predictions[row["prototype_class"] or "unknown"] += 1
+            resized = cv2.resize(crops[index], (tile_w, tile_h))
+            col, y = position % columns, position // columns
+            left, top = col * tile_w, y * (tile_h + caption_h)
+            sheet[top:top + tile_h, left:left + tile_w] = resized
+            lines = [f"{row['match_id']} f{row['frame_id']} s{row['slot']} {row['split']}",
+                     f"reader={row['bench_class'] or 'unknown'}",
+                     f"proto={row['prototype_class'] or 'unknown'} "
+                     f"{row['prototype_score']:.2f}/{row['prototype_margin']:.2f}"]
+            for line_index, caption in enumerate(lines):
+                cv2.putText(sheet, caption, (left + 3, top + tile_h + 16 + line_index * 17),
+                            cv2.FONT_HERSHEY_SIMPLEX, .36, (15, 15, 15), 1, cv2.LINE_AA)
+        cv2.imwrite(str(cluster_dir / f"cluster_{cluster_id:02d}.jpg"), sheet,
+                    [cv2.IMWRITE_JPEG_QUALITY, 92])
+        purity = max(member_predictions.values()) / len(representatives)
+        cluster_report.append({"cluster": cluster_id, "members": len(indices),
+                               "representative_count": len(representatives),
+                               "candidate_class_counts": dict(member_predictions),
+                               "representative_purity": purity,
+                               "name_assigned": None})
+    report = {
+        "encoder": "DINOv2 ViT-S/14", "encoder_parameters_millions": 21,
+        "encoder_license": "Apache-2.0",
+        "templates": {"count": len(template_paths), "classes": sorted(set(template_classes)),
+                      "class_count": len(set(template_classes)), "sources": template_paths},
+        "candidate_count": len(candidates), "validation_reliable_labels": len(validation),
+        "temporally_verified_embedding_labels": len(promoted),
+        "verified_embedding_labels_by_class": dict(collections.Counter(
+            row["class_name"] for row in promoted)),
+        "embedding_input": "BenchReader object box with 8% margin; fixed slot crop fallback",
+        "validation_proxy": {"correct": correct, "recognized": recognized,
+                             "coverage": recognized / max(1, len(validation)),
+                             "accuracy_all": correct / max(1, len(validation)),
+                             "accuracy_when_recognized": correct / max(1, recognized),
+                             "unknown": len(validation) - recognized,
+                             "confusion": dict(confusions)},
+        "thresholds": {"minimum_similarity": config["embedding_min_similarity"],
+                       "minimum_margin": config["embedding_min_margin"]},
+        "runtime_seconds": elapsed,
+        "warm_cache_ms_per_candidate": elapsed * 1000 / len(candidates),
+        "single_crop_inference_ms": inference["mean_ms"],
+        "peak_vram_bytes": inference["peak_vram_bytes"],
+        "inference_device": inference["device"],
+        "feature_cache": str(cache_dir / "dinov2_vits14_features.npz"),
+        "candidate_file": str(ARTIFACTS / "embedding_candidates.jsonl"),
+        "cluster_contact_sheets": str(cluster_dir), "clusters": cluster_report,
+        "identities_assigned_to_clusters": False,
+        "star_labels": 0,
+        "warning": "Validation truth is conservative BenchReader temporal agreement, not manual ground truth.",
+    }
+    (ARTIFACTS / "embedding_research.json").write_text(
+        json.dumps(report, indent=2, ensure_ascii=False), encoding="utf-8")
+    print(json.dumps({key: value for key, value in report.items() if key != "templates"},
+                     indent=2, ensure_ascii=False))
+    return report
+
+
+def field_research() -> dict:
+    """Collect unverified own-healthbar field crops as a separate exploratory set."""
+    from utils.ml_embeddings import (cosine_margin_match, extract_embeddings,
+                                     load_template_references, prototype_scores)
+
+    config = load_config()
+    cache_dir = Path(config["embedding_cache_dir"])
+    manifest = _load_jsonl(ARTIFACTS / "manifest.jsonl")
+    grid = json.loads((ROOT / "grid_positions.json").read_text(encoding="utf-8"))
+    cells = [cell for cell in grid if cell["name"].startswith("camp[")]
+    rows, crops = [], []
+    for frame in manifest:
+        if (frame.get("phase") != "deploy" or not frame.get("selected")
+                or frame.get("split") not in {"train", "validation"}
+                or _group_key(frame) in FIXED_TEST_MATCHES):
+            continue
+        image = cv2.imread(frame["path"])
+        if image is None:
+            continue
+        hsv = cv2.cvtColor(image, cv2.COLOR_BGR2HSV)
+        for cell in cells:
+            x0, y0, x1, y1 = cell["rect"]
+            roi = image[y0:y1, x0:x1]
+            band = hsv[y0:min(y0 + 24, hsv.shape[0]), x0:x1]
+            blue = cv2.inRange(band, (95, 140, 160), (110, 255, 255))
+            blue_pixels = int(cv2.countNonZero(blue))
+            if blue_pixels < 18:
+                continue
+            rows.append({"session_id": frame["session_id"], "match_id": frame["match_id"],
+                         "frame_id": frame["frame_id"], "split": frame["split"],
+                         "image": frame["path"], "cell_rect": cell["rect"],
+                         "field_cell": cell["name"],
+                         "blue_healthbar_pixels": blue_pixels})
+            crops.append(roi)
+    if not crops:
+        _write_jsonl(ARTIFACTS / "field_candidates.jsonl", [])
+        report = {"dataset": str(ARTIFACTS / "field_candidates.jsonl"),
+                  "candidate_crops": 0, "source_frames": 0, "field_cells": len(cells),
+                  "template_classes": [], "template_class_count": 0,
+                  "prototype_candidate_counts": {},
+                  "similarity_threshold": config["embedding_min_similarity"],
+                  "contact_sheet": None, "identity_labels": 0,
+                  "ownership_verified": 0, "training_examples": 0,
+                  "limitation": "No own-healthbar-like cells were found in selected non-holdout deployment frames."}
+        (ARTIFACTS / "field_research.json").write_text(
+            json.dumps(report, indent=2, ensure_ascii=False), encoding="utf-8")
+        return report
+    refs, ref_classes, _ = load_template_references([ROOT / "templates" / "field"], cache_dir)
+    vectors = extract_embeddings(crops, cache_dir, config["embedding_batch_size"])
+    all_scores = prototype_scores(vectors, refs, ref_classes)
+    for row, scores in zip(rows, all_scores):
+        top_class, top_score = max(scores.items(), key=lambda item: item[1])
+        candidate_class, best_score, margin = cosine_margin_match(
+            scores, config["embedding_min_similarity"], config["embedding_min_margin"])
+        row.update(field_research_candidate(
+            {key: row[key] for key in ("session_id", "match_id", "frame_id", "split", "image")},
+            row["field_cell"], candidate_class, best_score,
+            row["blue_healthbar_pixels"]))
+        row.update({"nearest_template": top_class, "nearest_template_similarity": top_score,
+                    "prototype_margin": margin, "identity_label": None,
+                    "ownership_verified": False, "status": "exploratory_unknown"})
+    _write_jsonl(ARTIFACTS / "field_candidates.jsonl", rows)
+    output = ARTIFACTS / "field_research"
+    output.mkdir(parents=True, exist_ok=True)
+    ordered = sorted(range(len(rows)), key=lambda index: rows[index]["nearest_template_similarity"],
+                     reverse=True)[:60]
+    columns, tile_w, tile_h, caption_h = 6, 160, 130, 44
+    sheet = np.full((math.ceil(len(ordered) / columns) * (tile_h + caption_h),
+                     columns * tile_w, 3), 245, dtype=np.uint8)
+    for position, index in enumerate(ordered):
+        crop, row = crops[index], rows[index]
+        resized = cv2.resize(crop, (tile_w, tile_h))
+        col, line = position % columns, position // columns
+        left, top = col * tile_w, line * (tile_h + caption_h)
+        sheet[top:top + tile_h, left:left + tile_w] = resized
+        caption = f"{row['match_id']} f{row['frame_id']} {row['nearest_template']}"
+        cv2.putText(sheet, caption, (left + 2, top + tile_h + 14),
+                    cv2.FONT_HERSHEY_SIMPLEX, .30, (15, 15, 15), 1, cv2.LINE_AA)
+        cv2.putText(sheet, f"score={row['nearest_template_similarity']:.2f} unverified",
+                    (left + 2, top + tile_h + 31), cv2.FONT_HERSHEY_SIMPLEX, .29,
+                    (15, 15, 15), 1, cv2.LINE_AA)
+    sheet_path = output / "field_candidates_top60.jpg"
+    cv2.imwrite(str(sheet_path), sheet, [cv2.IMWRITE_JPEG_QUALITY, 92])
+    events = [event for session in RECORDINGS.iterdir() if session.is_dir()
+              for event in _read_events(session)]
+    confirmed_purchases = sum(
+        event.get("event_type") == "action_verification_result"
+        and (event.get("data") or {}).get("action_type") == "purchase"
+        and (event.get("data") or {}).get("status") == "CONFIRMED"
+        for event in events)
+    report = {"dataset": str(ARTIFACTS / "field_candidates.jsonl"),
+              "candidate_crops": len(rows), "source_frames": len({row["image"] for row in rows}),
+              "field_cells": len(cells), "template_classes": sorted(set(ref_classes)),
+              "template_class_count": len(set(ref_classes)),
+              "prototype_candidate_counts": dict(collections.Counter(
+                  row["nearest_template"] for row in rows
+                  if row["nearest_template_similarity"] >= config["embedding_min_similarity"])),
+              "similarity_threshold": config["embedding_min_similarity"],
+              "confirmed_purchase_events_available": confirmed_purchases,
+              "contact_sheet": str(sheet_path),
+              "identity_labels": 0, "ownership_verified": 0, "training_examples": 0,
+              "limitation": "Blue health-bar pixels only nominate cells; field template similarity and purchase events do not independently prove unit identity or ownership."}
+    (ARTIFACTS / "field_research.json").write_text(
+        json.dumps(report, indent=2, ensure_ascii=False), encoding="utf-8")
+    return report
+
+
 def run_all(skip_train: bool = False, epochs: int = 40) -> None:
+    previous_export = (json.loads((ARTIFACTS / "export.json").read_text(encoding="utf-8"))
+                       if (ARTIFACTS / "export.json").exists() else None)
     audit()
     prepare()
     label()
     contact_sheets()
+    embedding_research()
+    field_research()
     validate()
-    export_dataset()
+    current_export = export_dataset()
+    audit()
     if skip_train:
+        return
+    if not should_train_for_data_gain(current_export, previous_export):
+        result = {"trained": False,
+                  "reason": "No material eligible-data gain or class-balanced validation set.",
+                  "previous_train_objects": (previous_export or {}).get("train_objects"),
+                  "current_train_objects": current_export["train_objects"],
+                  "previous_classes": (previous_export or {}).get("classes", []),
+                  "current_classes": current_export["classes"],
+                  "validation_class_counts": current_export["validation_class_counts"]}
+        (ARTIFACTS / "training_skipped.json").write_text(
+            json.dumps(result, indent=2), encoding="utf-8")
+        print(json.dumps(result, indent=2))
+        evaluate()
+        improve()
         return
     train(epochs=epochs, resume=True)
     evaluate()
+    candidate_path = ARTIFACTS / "training_candidate.json"
+    if candidate_path.exists():
+        candidate = json.loads(candidate_path.read_text(encoding="utf-8"))
+        evaluate(Path(candidate["best_weights"]), ARTIFACTS / "evaluation_candidate.json")
     improve()
 
 
@@ -946,6 +1620,10 @@ def main(argv: list[str] | None = None) -> int:
     commands.add_parser("label")
     commands.add_parser("validate")
     commands.add_parser("contact")
+    embed_parser = commands.add_parser("embed")
+    embed_parser.add_argument("--max-clusters", type=int, default=24)
+    embed_parser.add_argument("--representatives", type=int, default=12)
+    commands.add_parser("field-research")
     train_parser = commands.add_parser("train")
     train_parser.add_argument("--epochs", type=int, default=40)
     eval_parser = commands.add_parser("evaluate")
@@ -963,6 +1641,8 @@ def main(argv: list[str] | None = None) -> int:
     elif args.command == "label": label()
     elif args.command == "validate": validate()
     elif args.command == "contact": contact_sheets()
+    elif args.command == "embed": embedding_research(args.max_clusters, args.representatives)
+    elif args.command == "field-research": field_research()
     elif args.command == "train": train(args.epochs)
     elif args.command == "evaluate": evaluate(args.weights)
     elif args.command == "improve": improve(args.max_rounds)

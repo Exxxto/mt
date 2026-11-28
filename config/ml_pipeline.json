@@ -12,5 +12,9 @@
   "near_duplicate_phash_distance": 1,
   "max_improve_rounds": 1,
   "min_train_objects": 12,
-  "min_validation_objects": 2
+  "min_validation_objects": 2,
+  "embedding_cache_dir": "D:/merge-tactics-bot-ml-cache",
+  "embedding_min_similarity": 0.8,
+  "embedding_min_margin": 0.06,
+  "embedding_batch_size": 32
 }
