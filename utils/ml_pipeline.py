@@ -85,7 +85,12 @@ def should_train_for_data_gain(current: dict, previous: dict | None,
         return False
     if previous is None:
         return True
-    new_classes = classes - set(previous.get("classes", []))
+    previous_classes = set(previous.get("classes", []))
+    previous_validation = previous.get("validation_class_counts", {})
+    if previous_classes and any(previous_validation.get(name, 0) < min_validation_per_class
+                                 for name in previous_classes):
+        return True
+    new_classes = classes - previous_classes
     added_examples = current.get("train_objects", 0) - previous.get("train_objects", 0)
     return bool(new_classes or added_examples >= min_added)
 
@@ -208,33 +213,92 @@ def _group_key(row: dict) -> str:
     return f"{row['session_id']}/{row['match_id']}"
 
 
+def resolve_artifact_path(value: str | Path | None) -> Path | None:
+    """Resolve paths saved by older checkouts against the current data roots."""
+    if value is None:
+        return None
+    path = Path(value)
+    if path.exists() or not path.is_absolute():
+        return path
+    normalized = str(value).replace("\\", "/")
+    for marker, root in (("/ml_artifacts/", ARTIFACTS), ("/recordings/", RECORDINGS)):
+        if marker in normalized:
+            suffix = normalized.rsplit(marker, 1)[1]
+            candidate = root / Path(suffix)
+            if candidate.exists():
+                return candidate
+    project_marker = "/merge-tactics-bot/"
+    if project_marker in normalized:
+        candidate = ROOT / Path(normalized.rsplit(project_marker, 1)[1])
+        if candidate.exists():
+            return candidate
+    return path
+
+
+def supported_export_classes(counts: dict, min_train: int = 12,
+                             min_validation: int = 2) -> list[str]:
+    return sorted(name for name, splits in counts.items()
+                  if splits.get("train", 0) >= min_train
+                  and splits.get("validation", 0) >= min_validation)
+
+
+def available_evaluation_weights() -> Path | None:
+    summary = ARTIFACTS / "training.json"
+    saved = None
+    if summary.is_file():
+        try:
+            saved = json.loads(summary.read_text(encoding="utf-8")).get("best_weights")
+        except (OSError, json.JSONDecodeError):
+            pass
+    candidate = resolve_artifact_path(saved or ARTIFACTS / "runs/bench-yolo26n/weights/best.pt")
+    if not candidate.is_absolute():
+        candidate = ROOT / candidate
+    return candidate if candidate.is_file() else None
+
+
 def assign_splits(rows: list[dict], fixed_test_groups: set[str] | None = None,
-                  seed: int | None = None, validation_percent: int = 15) -> list[dict]:
-    """Assign whole matches deterministically, reserving declared test matches first."""
+                  seed: int | None = None, validation_percent: int = 15,
+                  group_classes: dict[str, set[str]] | None = None) -> list[dict]:
+    """Assign whole matches deterministically while covering shared classes in validation."""
     fixed_test_groups = fixed_test_groups or set()
     seed = load_config()["seed"] if seed is None else seed
     groups = sorted({_group_key(row) for row in rows})
+    available = [group for group in groups if group not in fixed_test_groups]
+    target = max(1, round(len(available) * validation_percent / 100)) if len(available) > 1 else 0
+    class_groups = collections.defaultdict(set)
+    for group, names in (group_classes or {}).items():
+        if group in available:
+            for name in names:
+                class_groups[name].add(group)
+    validation_groups = set()
+    eligible_classes = {name for name, members in class_groups.items() if len(members) >= 2}
+    while eligible_classes:
+        candidates = [group for group in available if group not in validation_groups
+                      and len(available) - len(validation_groups) > 1]
+        if not candidates:
+            break
+        def score(group):
+            uncovered = {name for name in eligible_classes
+                         if group in class_groups[name]
+                         and not (class_groups[name] & validation_groups)}
+            # Prefer rare classes, then the seeded stable order.
+            coverage = sum(1 / len(class_groups[name]) for name in uncovered)
+            tie = hashlib.sha256(f"validation:{seed}:{group}".encode()).digest()
+            return coverage, tie
+        chosen = max(candidates, key=score)
+        if score(chosen)[0] == 0:
+            break
+        validation_groups.add(chosen)
+    while len(validation_groups) < target and len(validation_groups) < len(available) - 1:
+        candidates = [group for group in available if group not in validation_groups]
+        validation_groups.add(min(candidates, key=lambda group: hashlib.sha256(
+            f"validation:{seed}:{group}".encode()).digest()))
     result = []
     for row in rows:
         group = _group_key(row)
-        digest = hashlib.sha256(f"{seed}:{group}".encode()).digest()
-        bucket = int.from_bytes(digest[:4], "big") % 100
         split = "test" if group in fixed_test_groups else (
-            "validation" if bucket < validation_percent else "train")
+            "validation" if group in validation_groups else "train")
         result.append({**row, "split": split})
-    # Small archives still get a validation group when at least two non-test matches exist.
-    available = [group for group in groups if group not in fixed_test_groups]
-    assigned = {row["split"] for row in result}
-    if len(available) >= 2 and "validation" not in assigned:
-        chosen = min(available, key=lambda group: hashlib.sha256(
-            f"validation:{seed}:{group}".encode()).digest())
-        result = [{**row, "split": "validation" if _group_key(row) == chosen else row["split"]}
-                  for row in result]
-    if len(available) >= 2 and not any(row["split"] == "train" for row in result):
-        chosen = max(available, key=lambda group: hashlib.sha256(
-            f"train:{seed}:{group}".encode()).digest())
-        result = [{**row, "split": "train" if _group_key(row) == chosen else row["split"]}
-                  for row in result]
     return result
 
 
@@ -637,7 +701,17 @@ def prepare(seed: int | None = None) -> list[dict]:
     source_rows = []
     for session in sorted(path for path in RECORDINGS.iterdir() if path.is_dir()):
         source_rows.extend(discover_frames(session))
-    rows = assign_splits(source_rows, FIXED_TEST_MATCHES, seed=seed)
+    group_classes = collections.defaultdict(set)
+    for filename in ("labels.jsonl", "embedding_labels.jsonl", "purchase_labels.jsonl"):
+        for label in _load_jsonl(ARTIFACTS / filename):
+            if label.get("status") == "reliable_pseudo" and label.get("class_name"):
+                group_classes[_group_key(label)].add(label["class_name"])
+    for frame in _load_jsonl(ARTIFACTS / "frames_labeled.jsonl"):
+        for slot in frame.get("slots", []):
+            if slot.get("status") == "reliable_pseudo" and slot.get("class_name"):
+                group_classes[_group_key(frame)].add(slot["class_name"])
+    rows = assign_splits(source_rows, FIXED_TEST_MATCHES, seed=seed,
+                         group_classes=group_classes)
     cache_path = ARTIFACTS / "prepare_cache.json"
     try:
         cache = json.loads(cache_path.read_text(encoding="utf-8"))
@@ -874,8 +948,6 @@ def export_dataset(min_examples: int = 12) -> dict:
                 groups[slot["class_name"]].add(_group_key(frame))
     classes = sorted(name for name, count in supported.items()
                      if count >= min_examples and len(groups[name]) >= 2)
-    if not classes:
-        raise RuntimeError("No class has enough reliable training examples from multiple matches")
     dataset = ARTIFACTS / "dataset"
     for split in ("train", "validation"):
         for folder in (dataset / "images" / split, dataset / "labels" / split):
@@ -967,6 +1039,33 @@ def export_dataset(min_examples: int = 12) -> dict:
                              "slot": slot["slot"], "split": split,
                              "objects": 1 if line else 0,
                              "class_name": slot["class_name"] if line else None})
+    final_counts = collections.defaultdict(lambda: collections.Counter())
+    final_groups = collections.defaultdict(set)
+    for item in rows_out:
+        if item["objects"]:
+            final_counts[item["class_name"]][item["split"]] += 1
+            if item["split"] == "train":
+                final_groups[item["class_name"]].add(_group_key(item))
+    final_classes = [name for name in supported_export_classes(final_counts, min_examples, 2)
+                     if len(final_groups[name]) >= 2]
+    if final_classes != classes:
+        class_to_id = {name: index for index, name in enumerate(final_classes)}
+        kept = []
+        for item in rows_out:
+            if item["objects"] and item["class_name"] not in class_to_id:
+                Path(item["image"]).unlink(missing_ok=True)
+                Path(item["labels"]).unlink(missing_ok=True)
+                skipped["final_class_support_filtered_objects"] += 1
+                exported[item["split"]] -= 1
+                continue
+            if item["objects"]:
+                label_path = Path(item["labels"])
+                values = label_path.read_text(encoding="utf-8").split()
+                values[0] = str(class_to_id[item["class_name"]])
+                label_path.write_text(" ".join(values), encoding="utf-8")
+            kept.append(item)
+        rows_out = kept
+        classes = final_classes
     yaml = f"path: {dataset.as_posix()}\ntrain: images/train\nval: images/validation\nnames:\n"
     yaml += "".join(f"  {index}: {name}\n" for index, name in enumerate(classes))
     (dataset / "data.yaml").write_text(yaml, encoding="utf-8")
@@ -992,6 +1091,24 @@ def export_dataset(min_examples: int = 12) -> dict:
                "validation_objects": sum(row["objects"] for row in rows_out if row["split"] == "validation"),
                "train_class_counts": dict(train_class_counts),
                "validation_class_counts": dict(validation_class_counts),
+               "class_support": {
+                   name: {
+                       "reliable_train_labels": supported[name],
+                       "reliable_train_matches": len(groups[name]),
+                       "final_train_objects": final_counts[name]["train"],
+                       "final_validation_objects": final_counts[name]["validation"],
+                       "supported": name in classes,
+                       "reason": ("supported" if name in classes else "; ".join(
+                           reason for failed, reason in (
+                               (supported[name] < min_examples, "below_min_train_objects"),
+                               (len(groups[name]) < 2, "below_min_train_matches"),
+                               (final_counts[name]["train"] < min_examples,
+                                "below_final_train_objects"),
+                               (final_counts[name]["validation"] < 2,
+                                "below_final_validation_objects")) if failed)
+                           or "excluded_by_final_export_filters"),
+                   } for name in sorted(set(supported) | set(final_counts))
+               },
                "empty_slot_examples": dict(empty_examples),
                "skipped_frames": dict(skipped), "dataset": str(dataset)}
     (ARTIFACTS / "export.json").write_text(json.dumps(summary, indent=2), encoding="utf-8")
@@ -1024,7 +1141,9 @@ def train(epochs: int | None = None, resume: bool = True) -> dict:
     epochs = config["epochs"] if epochs is None else epochs
     export = json.loads((ARTIFACTS / "export.json").read_text(encoding="utf-8"))
     if (export["train_objects"] < config["min_train_objects"]
-            or export["validation_objects"] < config["min_validation_objects"]):
+            or export["validation_objects"] < config["min_validation_objects"]
+            or any(export.get("validation_class_counts", {}).get(name, 0) < 2
+                   for name in export.get("classes", []))):
         raise RuntimeError("Too few isolated train/validation slot crops for a detector experiment")
     torch, gpu = _torch_gpu_smoke()
     try:
@@ -1045,9 +1164,11 @@ def train(epochs: int | None = None, resume: bool = True) -> dict:
     training_fingerprint = hashlib.sha256(
         (dataset_hash + json.dumps({**config, "epochs": epochs}, sort_keys=True)).encode()
     ).hexdigest()
+    prior_candidate_weights = resolve_artifact_path(
+        prior_candidate.get("best_weights")) if prior_candidate else None
     if (prior_candidate
             and prior_candidate.get("training_fingerprint") == training_fingerprint
-            and Path(prior_candidate.get("best_weights", "")).exists()):
+            and prior_candidate_weights and prior_candidate_weights.exists()):
         print("Training already completed for this dataset/configuration; reusing its candidate checkpoint.")
         return prior_candidate
     if pending and pending.get("training_fingerprint") == training_fingerprint and resume:
@@ -1056,7 +1177,8 @@ def train(epochs: int | None = None, resume: bool = True) -> dict:
         run_dir = ARTIFACTS / "runs" / run_name
         last = run_dir / "weights" / "last.pt"
         can_resume = last.exists()
-        starting_weights = previous.get("best_weights") if previous else None
+        starting_weights = (resolve_artifact_path(previous.get("best_weights"))
+                            if previous and previous.get("best_weights") else None)
     else:
         prior_iteration = max((previous or {}).get("iteration", 0),
                               (prior_candidate or {}).get("iteration", 0))
@@ -1065,13 +1187,16 @@ def train(epochs: int | None = None, resume: bool = True) -> dict:
         run_dir = ARTIFACTS / "runs" / run_name
         last = run_dir / "weights" / "last.pt"
         action = training_action(previous, training_fingerprint, epochs,
-                                bool(previous and Path(previous.get("best_weights", "")).exists()),
+                                bool(previous and resolve_artifact_path(
+                                    previous.get("best_weights"))
+                                     and resolve_artifact_path(previous.get("best_weights")).exists()),
                                 last.exists())
         if action == "reuse":
             print("Training already completed for this dataset/configuration; reusing its checkpoint.")
             return previous
         can_resume = action == "resume" and resume and last.exists()
-        starting_weights = previous.get("best_weights") if previous else None
+        starting_weights = (resolve_artifact_path(previous.get("best_weights"))
+                            if previous and previous.get("best_weights") else None)
         pending = {"iteration": version, "run_name": run_name,
                    "dataset_sha256": dataset_hash, "training_fingerprint": training_fingerprint,
                    "epochs_requested": epochs}
@@ -1113,8 +1238,8 @@ def evaluate(model_path: Path | None = None, output_path: Path | None = None) ->
     if not torch.cuda.is_available():
         raise RuntimeError("CUDA is unavailable; refusing the requested GPU evaluation")
     if model_path is None and (ARTIFACTS / "training.json").exists():
-        model_path = Path(json.loads((ARTIFACTS / "training.json").read_text(encoding="utf-8"))["best_weights"])
-    model_path = Path(model_path or ARTIFACTS / "runs/bench-yolo26n/weights/best.pt")
+        model_path = json.loads((ARTIFACTS / "training.json").read_text(encoding="utf-8")).get("best_weights")
+    model_path = resolve_artifact_path(model_path or ARTIFACTS / "runs/bench-yolo26n/weights/best.pt")
     if not model_path.is_absolute():
         model_path = ROOT / model_path
     if not model_path.exists():
@@ -1839,7 +1964,14 @@ def run_all(skip_train: bool = False, epochs: int = 40) -> None:
         (ARTIFACTS / "training_skipped.json").write_text(
             json.dumps(result, indent=2), encoding="utf-8")
         print(json.dumps(result, indent=2))
-        evaluate()
+        weights = available_evaluation_weights()
+        if weights:
+            evaluate(weights)
+        else:
+            result["evaluation_skipped"] = "Previous model weights are missing."
+            (ARTIFACTS / "training_skipped.json").write_text(
+                json.dumps(result, indent=2), encoding="utf-8")
+            print(result["evaluation_skipped"])
         improve()
         return
     train(epochs=epochs, resume=True)

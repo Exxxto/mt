@@ -42,7 +42,10 @@ Preparation hashes every joined frame and uses a DCT perceptual hash on the benc
 region to select diverse representatives. The selection cache keys file size and
 mtime, so unchanged frames do not need their hashes recalculated. Dataset exports
 use isolated slot crops, which prevents an unlabelled character in another bench
-slot from becoming a false negative. Splits are deterministic and match-scoped.
+slot from becoming a false negative. Splits are deterministic, match-scoped, and
+use reliable class labels to place shared classes in train and validation when at
+least two eligible matches contain that class. Session IDs remain part of match
+identity because match numbers repeat between sessions.
 
 Each candidate record includes the source frame, session, match, frame and slot
 IDs, bounding box, class, star value, confidence, evidence, algorithm version,
@@ -52,8 +55,11 @@ coordinates, and scores for visual review.
 The pipeline writes `pipeline_losses.json` with the counts dropped at each
 preparation and export stage, including match holdout exclusion, frame selection,
 unsupported classes, neighbor conflicts, and near-duplicate crops. `export.json`
-also records train and validation object counts by class. Training is skipped
-unless all exported classes have at least two validation objects and the dataset
+also records train and validation object counts by class. Minimum class support is
+checked after crop deduplication and neighboring-slot filtering; classes below 12
+train objects, two validation objects, or two train matches are excluded from the
+exported class set. Training is skipped unless all exported classes have at least
+two validation objects and the dataset
 has gained a new eligible class or 25 train objects since the last export.
 Any future run writes `training_candidate.json` and evaluates it separately; the
 existing `training.json` best-model pointer is preserved. The historical holdout
@@ -114,19 +120,12 @@ Start the first session with a 30-minute duration, 2 GiB recording cap, and 1
 GiB free-space reserve:
 
 ```powershell
-.\.venv\Scripts\python.exe bot.py --collect-dataset --duration 1800 --diagnostics-dir D:\merge-tactics-bot-recordings --diagnostics-max-mb 2048 --min-free-mb 1024
+.\collect-and-train.ps1
 ```
 
-Then process and train the local recordings:
-
-```powershell
-$env:MT_RECORDINGS_DIR = 'D:\merge-tactics-bot-recordings'
-$env:MT_ARTIFACTS_DIR = 'D:\merge-tactics-bot-ml-artifacts'
-.\.venv-ml\Scripts\python.exe -m utils.ml_pipeline run-all
-```
-
-The convenience script `.\collect-and-train.ps1` runs both commands in
-sequence with the same defaults. Recording stops on the duration, file-size, or
+The convenience script writes recordings to this checkout's `recordings` folder
+and uses `ml_artifacts` for pipeline outputs, so collection and processing share
+the same data. Recording stops on the duration, file-size, or
 free-space limit; diagnostic close writes the final summary. `coverage.json`
 reports reliable examples, independent matches, distinct visual pose proxies,
 bench and field counts, known stars, exported train/validation counts, and
@@ -201,6 +200,35 @@ exist, so test mAP is not reported. Star accuracy is also unavailable. Since the
 trained detector scored below the existing reader on this held-out match test,
 the capped self-training stage added no data and did not promote a second model.
 The detector remains an offline experiment and is not connected to bot decisions.
+
+## Portable-path and match-balance rerun (2026-11-28)
+
+The relocated checkout contains all 2,494 recorded PNGs; 2,484 join to game
+frame events. The old training summary points at the previous Desktop checkout,
+but its `best.pt` and `last.pt` files exist under this checkout's
+`ml_artifacts/runs/bench-yolo26n/weights`. Evaluation and resume now resolve those
+legacy paths against the current artifact and recording roots. The collection
+script also writes to this checkout's `recordings` and `ml_artifacts` folders.
+
+Before the corrected split, the exported train counts were archer 19, barbarian
+21, spear goblin 15, princess 14, bomber 4, and knight 2; validation had only two
+archers. After deterministic match-level class balancing and final export
+filtering, the supported dataset has 15 barbarian train objects and 6 validation
+objects (182 train crops, 55 validation crops). The class support audit explains
+the exclusions: archer has 7 final train objects; spear goblin has 8; knight has
+2 train and 0 validation; bomber and princess each occur in only one train match;
+giant skeleton, royal ghost, and valkyrie are below the train minimum. These
+classes remain available in the source labels and will be reconsidered after new
+matches are collected. Only barbarian is currently included as a supported class.
+
+The corrected export met the configured minimums, so YOLO26n candidate v2 was
+trained for 40 requested epochs from the existing checkpoint. Its six-object
+validation set reported mAP50 0.995 and mAP50-95 0.995; these values are too small
+to support a quality claim. On the previously used historical holdout, v2 found
+40/61 occupied slots and identified 28/60 named units. The prior model found
+44/61 and identified 31/60. This holdout is not independent confirmation, so v2
+was not promoted and the original `training.json` best-model pointer remains.
+There are not yet new matches reserved for an independent final evaluation.
 
 Artifacts and full confusion counts are local under ignored `ml_artifacts/`.
 The small committed review fixture is the fixed holdout annotation; recordings,

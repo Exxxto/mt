@@ -84,6 +84,58 @@ class MLPipelineTests(unittest.TestCase):
         duplicate = r"C:\other\recordings\session-123\frames\000001.png"
         self.assertIsNone(relocated_cache_entry({old: entry, duplicate: entry}, new, 100, 42))
 
+    def test_old_absolute_artifact_paths_resolve_under_current_artifact_root(self):
+        from utils.ml_pipeline import resolve_artifact_path
+
+        with tempfile.TemporaryDirectory() as temp:
+            artifacts = Path(temp) / "ml_artifacts"
+            weights = artifacts / "runs" / "bench-yolo26n" / "weights" / "best.pt"
+            weights.parent.mkdir(parents=True)
+            weights.write_bytes(b"checkpoint")
+            with patch("utils.ml_pipeline.ARTIFACTS", artifacts):
+                resolved = resolve_artifact_path(
+                    r"C:\Users\Exxxto\Desktop\merge-tactics-bot\ml_artifacts\runs\bench-yolo26n\weights\best.pt")
+        self.assertEqual(resolved, weights)
+
+    def test_missing_previous_weights_are_reported_as_unavailable(self):
+        from utils.ml_pipeline import available_evaluation_weights
+
+        with tempfile.TemporaryDirectory() as temp:
+            artifacts = Path(temp)
+            (artifacts / "training.json").write_text(
+                json.dumps({"best_weights": r"C:\old\ml_artifacts\missing\best.pt"}),
+                encoding="utf-8")
+            with patch("utils.ml_pipeline.ARTIFACTS", artifacts):
+                self.assertIsNone(available_evaluation_weights())
+
+    def test_match_split_uses_class_coverage_without_splitting_matches(self):
+        from utils.ml_pipeline import assign_splits
+
+        rows = [
+            {"session_id": "s", "match_id": f"match-{match}", "frame_id": frame}
+            for match in range(1, 5) for frame in range(3)
+        ]
+        classes = {f"s/match-{match}": {"archer", "barbarian"}
+                   for match in range(1, 5)}
+        assigned = assign_splits(rows, seed=42, group_classes=classes)
+        splits = {}
+        for row in assigned:
+            splits.setdefault(row["match_id"], set()).add(row["split"])
+        self.assertTrue(all(len(value) == 1 for value in splits.values()))
+        for class_name in ("archer", "barbarian"):
+            class_splits = {next(iter(value)) for match, value in splits.items()
+                            if class_name in classes[f"s/{match}"]}
+            self.assertEqual(class_splits, {"train", "validation"})
+
+    def test_training_class_support_requires_final_train_and_validation_counts(self):
+        from utils.ml_pipeline import supported_export_classes
+
+        counts = {"archer": {"train": 12, "validation": 2},
+                  "bomber": {"train": 20, "validation": 1},
+                  "knight": {"train": 11, "validation": 4}}
+        self.assertEqual(supported_export_classes(counts, min_train=12, min_validation=2),
+                         ["archer"])
+
     def test_field_candidates_never_become_training_identity_labels(self):
         candidate = field_research_candidate(
             {"session_id": "s", "match_id": "match-001", "frame_id": 10},
@@ -125,6 +177,14 @@ class MLPipelineTests(unittest.TestCase):
         self.assertFalse(should_train_for_data_gain(unchanged, previous, min_added=25))
         self.assertTrue(should_train_for_data_gain(added_class, previous, min_added=25))
         self.assertFalse(should_train_for_data_gain(missing_validation, previous, min_added=25))
+
+    def test_training_retries_when_previous_export_lacked_class_validation(self):
+        previous = {"classes": ["archer", "barbarian"], "train_objects": 75,
+                    "validation_class_counts": {"archer": 2}}
+        current = {"classes": ["barbarian"], "train_objects": 15,
+                   "validation_class_counts": {"barbarian": 6}}
+
+        self.assertTrue(should_train_for_data_gain(current, previous, min_added=25))
 
     def test_embedding_labels_need_a_matching_uninterrupted_neighbor(self):
         candidates = [
