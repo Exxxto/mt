@@ -125,7 +125,7 @@ $env:MT_ARTIFACTS_DIR = 'D:\merge-tactics-bot-ml-artifacts'
 .\.venv-ml\Scripts\python.exe -m utils.ml_pipeline run-all
 ```
 
-The convenience script `.\.collect-and-train.ps1` runs both commands in
+The convenience script `.\collect-and-train.ps1` runs both commands in
 sequence with the same defaults. Recording stops on the duration, file-size, or
 free-space limit; diagnostic close writes the final summary. `coverage.json`
 reports reliable examples, independent matches, distinct visual pose proxies,
