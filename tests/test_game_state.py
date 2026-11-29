@@ -212,17 +212,119 @@ class GameStateTrackerTests(unittest.TestCase):
         self.assertEqual(unit.identity_source, 'transaction_inferred')
         self.assertIsNone(unit.name)
 
-    def test_contradictory_visual_name_unlinks_transaction_identity(self):
-        self.observe(field_observation(), frame_id=1)
-        self.observe(field_observation({9: (None, 'own')}), frame_id=2)
+    def test_single_visual_contradiction_disputes_purchase_link(self):
+        self.observe(field_observation({4: ('knight', 'own')}), frame_id=1)
+        self.observe(field_observation({4: ('knight', 'own'), 9: (None, 'own')}), frame_id=2)
         self.tracker.record_transaction(purchase(), name='archer', cost=2)
 
-        state = self.observe(field_observation({9: ('knight', 'own')}), frame_id=3)
+        state = self.observe(field_observation({4: ('knight', 'own'), 9: ('knight', 'own')}), frame_id=3)
 
-        self.assertEqual(state.confirmed_actions[0].status, 'confirmed_unlinked')
-        self.assertIsNone(state.confirmed_actions[0].instance_id)
-        self.assertEqual(state.units[0].stable_name, 'knight')
-        self.assertEqual(state.units[0].identity_source, 'visual')
+        action = state.confirmed_actions[0]
+        unit = next(unit for unit in state.units if unit.position == ('field', 9))
+        self.assertEqual(action.status, 'confirmed')
+        self.assertEqual(action.link_status, 'disputed')
+        self.assertEqual(action.instance_id, unit.instance_id)
+        self.assertEqual(unit.transaction_name, 'archer')
+        self.assertEqual(unit.name, 'knight')
+        self.assertEqual(unit.stable_name, 'archer')
+        self.assertEqual(unit.identity_status, 'disputed')
+        self.assertNotIn(unit.instance_id, state.readiness['sale_candidates'])
+
+    def test_transaction_history_survives_visual_miss_and_later_confirmation(self):
+        self.observe(field_observation({4: ('knight', 'own')}), frame_id=1)
+        self.observe(field_observation({4: ('knight', 'own'), 9: (None, 'own')}), frame_id=2)
+        self.tracker.record_transaction(purchase(), name='archer', cost=2)
+
+        missing = self.observe(field_observation({4: ('knight', 'own'), 9: (None, 'own')}),
+                               frame_id=3)
+        recovered = self.observe(field_observation({4: ('knight', 'own'), 9: ('archer', 'own')}),
+                                 frame_id=4)
+
+        unit = next(unit for unit in recovered.units if unit.position == ('field', 9))
+        action = recovered.confirmed_actions[0]
+        self.assertEqual(action.link_status, 'linked')
+        self.assertEqual(action.instance_id, unit.instance_id)
+        self.assertEqual(unit.transaction_name, 'archer')
+        self.assertEqual(unit.identity_source, 'visual')
+        self.assertEqual(unit.identity_confidence, 0.94)
+        self.assertEqual(unit.instance_id, next(u for u in missing.units
+                                                if u.position == ('field', 9)).instance_id)
+
+    def test_sustained_visual_contradiction_invalidates_link_but_keeps_purchase(self):
+        self.observe(field_observation({4: ('knight', 'own')}), frame_id=1)
+        self.observe(field_observation({4: ('knight', 'own'), 9: (None, 'own')}), frame_id=2)
+        self.tracker.record_transaction(purchase(), name='archer', cost=2)
+
+        for frame_id in (3, 6, 9):
+            state = self.observe(field_observation({4: ('knight', 'own'), 9: ('knight', 'own')}),
+                                 frame_id=frame_id)
+
+        action = state.confirmed_actions[0]
+        unit = next(unit for unit in state.units if unit.position == ('field', 9))
+        self.assertEqual(action.status, 'confirmed')
+        self.assertEqual(action.link_status, 'invalidated')
+        self.assertEqual(action.link_reason, 'sustained_visual_contradiction')
+        self.assertEqual(action.name, 'archer')
+        self.assertIsNone(action.instance_id)
+        self.assertEqual(unit.stable_name, 'knight')
+        self.assertIsNone(unit.transaction_id)
+        self.assertIn(unit.instance_id, state.readiness['sale_candidates'])
+
+    def test_same_frame_conflict_does_not_add_independent_evidence(self):
+        self.observe(field_observation({4: ('knight', 'own')}), frame_id=1)
+        self.observe(field_observation({4: ('knight', 'own'), 9: (None, 'own')}), frame_id=2)
+        self.tracker.record_transaction(purchase(), name='archer', cost=2)
+
+        for frame_id in (3, 3, 3):
+            state = self.observe(field_observation({4: ('knight', 'own'), 9: ('knight', 'own')}),
+                                 frame_id=frame_id)
+
+        unit = next(unit for unit in state.units if unit.position == ('field', 9))
+        self.assertEqual(unit.visual_conflict_count, 1)
+        self.assertEqual(unit.stable_name, 'archer')
+        self.assertEqual(state.confirmed_actions[0].link_status, 'disputed')
+
+    def test_disappeared_purchase_instance_is_not_reassigned_to_new_occupant(self):
+        self.observe(field_observation({4: ('knight', 'own')}), frame_id=1)
+        linked = self.observe(field_observation({4: ('knight', 'own'), 9: (None, 'own')}),
+                              frame_id=2)
+        self.tracker.record_transaction(purchase(), name='archer', cost=2)
+        old_id = next(unit.instance_id for unit in linked.units if unit.position == ('field', 9))
+
+        self.observe(field_observation({4: ('knight', 'own')}), frame_id=3)
+        replaced = self.observe(field_observation({4: ('knight', 'own'), 9: ('knight', 'own')}),
+                                frame_id=4)
+
+        new = next(unit for unit in replaced.units if unit.position == ('field', 9))
+        action = replaced.confirmed_actions[0]
+        self.assertEqual(action.link_status, 'invalidated')
+        self.assertEqual(action.link_reason, 'instance_missing')
+        self.assertEqual(action.name, 'archer')
+        self.assertIsNone(action.instance_id)
+        self.assertNotEqual(old_id, new.instance_id)
+        self.assertIsNone(new.transaction_id)
+
+    def test_linked_purchase_becomes_disputed_after_observed_possible_merge(self):
+        self.observe(field_observation({4: ('barbarian', 'own')}), frame_id=1, own_units=1)
+        self.observe(field_observation({4: ('barbarian', 'own'), 9: (None, 'own')}),
+                     frame_id=2, own_units=2)
+        self.tracker.record_transaction(purchase(), name='barbarian', cost=2)
+
+        state = self.observe(field_observation({4: ('barbarian', 'own')}),
+                             frame_id=3, own_units=1)
+
+        action = state.confirmed_actions[0]
+        survivor = next(unit for unit in state.units if unit.position == ('field', 4))
+        self.assertEqual(action.status, 'confirmed')
+        self.assertEqual(action.link_status, 'disputed')
+        self.assertEqual(action.link_reason, 'possible_merge_after_purchase')
+        self.assertTrue(action.possible_merge)
+        self.assertEqual(action.name, 'barbarian')
+        self.assertIsNone(action.instance_id)
+        self.assertIsNone(survivor.stars)
+        self.assertEqual(survivor.identity_status, 'disputed')
+        self.assertNotIn(survivor.instance_id, state.readiness['sale_candidates'])
+        self.assertIn('possible_merge_after_purchase:buy-1', state.conflicts)
 
     def test_sequential_purchases_reconcile_before_the_next_frame_pair(self):
         self.observe(field_observation({2: ('barbarian', 'own')}), frame_id=1)
@@ -551,6 +653,49 @@ class GameStateObserverTests(unittest.TestCase):
         self.assertIn('unit_identity_updated', events)
         self.assertIn('unit_position_updated', events)
         self.assertIn('game_state_conflict', events)
+
+    def test_identity_conflict_event_and_terminal_message_are_deduplicated(self):
+        from unittest.mock import Mock
+        diagnostics = Mock(enabled=True)
+        board_reader = Mock()
+        board_reader.read.return_value = BoardState(phase='deploy', elixir=5, own_units=2)
+        fields = Mock()
+        fields.read.side_effect = [
+            field_observation({4: ('knight', 'own')}, frame_id=1),
+            field_observation({4: ('knight', 'own'), 9: (None, 'own')}, frame_id=2),
+            field_observation({4: ('knight', 'own'), 9: ('knight', 'own')}, frame_id=3),
+            field_observation({4: ('knight', 'own'), 9: ('knight', 'own')}, frame_id=4),
+            field_observation({4: ('knight', 'own'), 9: ('archer', 'own')}, frame_id=5),
+            field_observation({4: ('knight', 'own'), 9: ('knight', 'own')}, frame_id=6),
+            field_observation({4: ('knight', 'own'), 9: ('knight', 'own')}, frame_id=9),
+            field_observation({4: ('knight', 'own'), 9: ('knight', 'own')}, frame_id=12),
+        ]
+        benches = Mock()
+        benches.read.side_effect = [bench_observation(frame_id=i) for i in (1, 2, 3, 4, 5, 6, 9, 12)]
+        observer = GameStateObserver(diagnostics, board_reader, GameStateTracker(), fields, benches)
+        observer.observe(object(), phase='deploy', match_id='match-1', round_index=1, frame_id=1)
+        observer.observe(object(), phase='deploy', match_id='match-1', round_index=1, frame_id=2)
+        observer.record_transaction(purchase(), name='archer', cost=2)
+
+        with self.assertLogs('core.game_state', level='INFO') as logs:
+            observer.observe(object(), phase='deploy', match_id='match-1', round_index=1, frame_id=3)
+            observer.observe(object(), phase='deploy', match_id='match-1', round_index=1, frame_id=4)
+
+        events = [call.args[0] for call in diagnostics.event.call_args_list]
+        self.assertEqual(events.count('identity_conflict_detected'), 1)
+        state_messages = [line for line in logs.output if '[STATE] Round' in line]
+        self.assertEqual(len(state_messages), 1)
+        self.assertIn('archer [conflict: visual=knight]', logs.output[0])
+        observer.observe(object(), phase='deploy', match_id='match-1', round_index=1, frame_id=5)
+        for frame_id in (6, 9, 12):
+            observer.observe(object(), phase='deploy', match_id='match-1', round_index=1,
+                             frame_id=frame_id)
+
+        events = [call.args[0] for call in diagnostics.event.call_args_list]
+        self.assertEqual(events.count('identity_conflict_resolved'), 2)
+        self.assertEqual(events.count('identity_visual_confirmed_history'), 1)
+        self.assertEqual(events.count('identity_stable_name_revised'), 1)
+        self.assertEqual(events.count('purchase_link_invalidated'), 1)
 
     def test_confirmed_transaction_event_is_deduplicated(self):
         from unittest.mock import Mock
