@@ -25,6 +25,7 @@ from config.target_comp import TARGET_COMP, target_rank
 from config.board_layout import SHOP_CENTERS
 from core.action_verifier import ActionStatus, ActionVerifier, Observation, VerificationBudget
 from core.adb_controller import ADBActionResult
+from core.board_state import BoardState
 
 logger = logging.getLogger(__name__)
 VERIFY_MAX_RECHECKS = 1
@@ -447,6 +448,11 @@ class DeployPlanner:
                     reason = "stale_frame"
                     break
 
+            self._observe_game_state(screen, frame_id, phase='deploy', elixir=elixir,
+                                     cards=cards, own_units=units_before)
+            if state_observer is not None:
+                state_observer.begin_transaction(action_id, 'purchase')
+
             logger.info(f"[BUY] {choice.name} ({choice.cost}) -> {state.star(choice.name)}*")
             if dry_run:
                 if diagnostic_enabled:
@@ -530,19 +536,28 @@ class DeployPlanner:
             read = self._read_elixir(screen) if screen is not None else None
             if read is not None:
                 last_observed_elixir = read
+            phase_reader = getattr(self.reader, "phase", None)
+            after_phase = phase_reader(screen) if screen is not None and callable(phase_reader) else None
+            after_cards = (self.reader.shop_cards(screen)
+                           if screen is not None and (self.verify_actions or state_observer is not None)
+                           else [])
+            after_units = (self.reader.own_units(screen)
+                           if screen is not None and self.verify_actions else None)
+            if state_observer is not None:
+                self._observe_game_state(screen, frame_id, phase=after_phase, elixir=read,
+                                         cards=after_cards, own_units=after_units)
             if self.verify_actions:
-                after_cards = self.reader.shop_cards(screen) if screen is not None else []
                 before_observation = Observation(
-                    phase=self.reader.phase(before_screen), elixir=elixir_before,
+                    phase=(phase_reader(before_screen) if callable(phase_reader) else None), elixir=elixir_before,
                     shop_cards=self._shop_signature(cards),
                     selected_slot=self._selected_signature(cards, choice),
                     own_units=units_before,
                 )
                 after_observation = Observation(
-                    phase=self.reader.phase(screen) if screen is not None else None,
+                    phase=after_phase,
                     elixir=read, shop_cards=self._shop_signature(after_cards),
                     selected_slot=self._selected_signature(after_cards, choice),
-                    own_units=self.reader.own_units(screen) if screen is not None else None,
+                    own_units=after_units,
                 )
                 result = self.action_verifier.verify_purchase(
                     action_id=action_id or f"local-{uuid.uuid4().hex}",
@@ -571,9 +586,13 @@ class DeployPlanner:
                         read = self._read_elixir(screen) if screen is not None else None
                         if read is not None:
                             last_observed_elixir = read
+                        after_phase = phase_reader(screen) if screen is not None and callable(phase_reader) else None
                         after_cards = self.reader.shop_cards(screen) if screen is not None else []
+                        if state_observer is not None:
+                            self._observe_game_state(screen, frame_id, phase=after_phase, elixir=read,
+                                                     cards=after_cards)
                         after_observation = Observation(
-                            phase=self.reader.phase(screen) if screen is not None else None,
+                            phase=after_phase,
                             elixir=read, shop_cards=self._shop_signature(after_cards),
                             selected_slot=self._selected_signature(after_cards, choice),
                         )
@@ -589,8 +608,6 @@ class DeployPlanner:
                         )
                         if result.status is not ActionStatus.UNKNOWN:
                             break
-                if state_observer is not None:
-                    state_observer.record_transaction(result, name=choice.name, cost=choice.cost)
                 if diagnostic_enabled:
                     self.diagnostics.event(
                         "action_verification_result", frame_id=frame_id, action_id=action_id,
@@ -601,6 +618,9 @@ class DeployPlanner:
                             "recognition_duration_ms": recognition_duration_ms,
                         },
                     )
+                if state_observer is not None:
+                    state_observer.record_transaction(result, name=choice.name, cost=choice.cost)
+                if diagnostic_enabled:
                     if getattr(self, "dataset_selector", None) is not None:
                         self.diagnostics.event(
                             "collection_purchase", frame_id=frame_id, action_id=action_id,
@@ -799,6 +819,20 @@ class DeployPlanner:
             if observer is not None:
                 observer.observe(shot, reason=reason)
         return shot
+
+    def _observe_game_state(self, frame, frame_id, *, phase=None, elixir=None,
+                            cards=None, own_units=None):
+        observer = getattr(self, 'game_state_observer', None)
+        if observer is None or frame is None:
+            return
+        diagnostics = getattr(self, 'diagnostics', None)
+        board = BoardState(phase=phase, elixir=elixir, cards=cards, own_units=own_units)
+        observer.observe(
+            frame, phase=phase or self.reader.phase(frame), board=board,
+            match_id=getattr(diagnostics, '_match_id', None),
+            round_index=getattr(diagnostics, '_round_index', None),
+            frame_id=frame_id,
+        )
 
     def _record_state(self, screen, frame_id, elixir, elixir_certainty,
                       cards, orbs, units_before, units_after, state, source,

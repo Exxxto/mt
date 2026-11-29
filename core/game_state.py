@@ -121,6 +121,9 @@ class GameStateTracker:
         self._snapshot_history = {}
         self._last_conflicts = ()
         self._snapshot = None
+        self._last_candidates = {}
+        self._last_observed_unit_count = None
+        self._last_observed_phase = None
 
     @staticmethod
     def _timestamp(value):
@@ -141,6 +144,9 @@ class GameStateTracker:
         self._snapshot_history.clear()
         self._last_conflicts = ()
         self._snapshot = None
+        self._last_candidates = {}
+        self._last_observed_unit_count = None
+        self._last_observed_phase = None
 
     def record_transaction(self, result, *, name=None, cost=None):
         """Record one verifier result. Duplicate action IDs have no effect."""
@@ -160,6 +166,7 @@ class GameStateTracker:
             self._transaction_windows[result.action_id] = self._transaction_baseline(
                 result.frame_after, result.frame_before)
             self._invalidate_action_identities(result)
+            self.reconcile_current_frame(result.frame_after)
             return True
         if status not in (ActionStatus.CONFIRMED.value, ActionStatus.UNKNOWN.value,
                           ActionStatus.INTERRUPTED.value):
@@ -177,7 +184,39 @@ class GameStateTracker:
             self._transaction_windows[result.action_id] = self._transaction_baseline(
                 result.frame_after, result.frame_before)
             self._invalidate_action_identities(result)
+            self.reconcile_current_frame(result.frame_after)
         return True
+
+    def begin_transaction(self, action_id, action_type='purchase'):
+        if action_type != 'purchase':
+            return
+        for old_id, transaction in tuple(self._transactions.items()):
+            if (old_id != action_id and transaction.action_type == 'purchase'
+                    and transaction.status == 'confirmed_unlinked'):
+                self._transaction_windows.pop(old_id, None)
+
+    def reconcile_current_frame(self, frame_id):
+        snapshot = self._snapshot
+        if snapshot is None or snapshot.frame_id != frame_id or self._last_observed_phase != 'deploy':
+            return snapshot
+        conflicts = []
+        self._reconcile_transactions(
+            self._last_candidates, tuple(self._units.values()), snapshot.observed_at, conflicts,
+            allow_purchase_link=True, current_unit_count=self._last_observed_unit_count,
+        )
+        state = replace(
+            snapshot,
+            units=tuple(unit for unit in self._units.values() if unit.presence != 'missing'),
+            confirmed_actions=tuple(tx for tx in self._transactions.values()
+                                    if tx.status.startswith('confirmed')),
+            pending_transactions=tuple(tx for tx in self._transactions.values()
+                                       if tx.status == 'pending'),
+            conflicts=tuple(dict.fromkeys((*snapshot.conflicts, *conflicts))),
+        )
+        self._snapshot = state
+        if frame_id is not None:
+            self._snapshot_history[frame_id] = state
+        return state
 
     def _invalidate_action_identities(self, result):
         if result.action_type not in ('purchase', 'sale', 'sell', 'move', 'merge'):
@@ -285,7 +324,8 @@ class GameStateTracker:
         else:
             confirmation_age = (prior.confirmation_age_frames + 1) if prior else 0
             within_window = (prior is not None and prior.stable_name is not None
-                             and confirmation_age <= self.IDENTITY_HOLD_FRAMES
+                             and (prior.identity_source == 'transaction_inferred'
+                                  or confirmation_age <= self.IDENTITY_HOLD_FRAMES)
                              and instance_id not in self._identity_invalidated_ids)
             stable_name = prior.stable_name if within_window else None
             identity_confidence = (prior.identity_confidence * 0.75
@@ -429,6 +469,9 @@ class GameStateTracker:
         self._round_index = round_index
         phase = board.phase if board else None
         candidates = self._candidates(field, bench)
+        self._last_candidates = candidates
+        self._last_observed_unit_count = board.own_units if board else None
+        self._last_observed_phase = phase
         if phase == 'deploy':
             candidates = {position: candidate for position, candidate in candidates.items()
                           if candidate['team'] != 'enemy'}
@@ -440,16 +483,20 @@ class GameStateTracker:
             units = tuple(unit for unit in self._units.values() if unit.presence != 'missing')
             battle_units = self._battle_units(candidates, observed_at) if phase == 'battle' else ()
 
-        field_cells = tuple(CellState(
+        current_field_cells = tuple(CellState(
             cell.cell_index, cell.cell_id, cell.occupancy,
             cell.ownership if cell.ownership in ('own', 'enemy') else None,
             assigned.get(('field', cell.cell_index)), cell.unit_name, cell.stars,
             cell.legacy_cell_id,
         ) for cell in field.cells) if field else ()
-        bench_slots = tuple(BenchSlotState(
+        current_bench_slots = tuple(BenchSlotState(
             slot.index, slot.occupancy, assigned.get(('bench', slot.index)),
             slot.unit_name, slot.stars,
         ) for slot in bench.slots) if bench else ()
+        field_cells = (self._last_snapshot.field_cells
+                       if phase == 'battle' and self._last_snapshot else current_field_cells)
+        bench_slots = (self._last_snapshot.bench_slots
+                       if phase == 'battle' and self._last_snapshot else current_bench_slots)
 
         if field and len(field.cells) != 20:
             conflicts.append('field_cell_count_incomplete')
@@ -470,6 +517,7 @@ class GameStateTracker:
         self._reconcile_transactions(candidates, units, observed_at, conflicts,
                                      allow_purchase_link=phase == 'deploy',
                                      current_unit_count=board.own_units if board else None)
+        self._reconsider_inferred_transactions()
         if phase == 'deploy':
             units = tuple(unit for unit in self._units.values() if unit.presence != 'missing')
         known_cards = {}
@@ -510,6 +558,24 @@ class GameStateTracker:
             for old_frame in sorted(self._snapshot_history)[:-12]:
                 self._snapshot_history.pop(old_frame, None)
         return snapshot
+
+    def _reconsider_inferred_transactions(self):
+        for action_id, transaction in tuple(self._transactions.items()):
+            if transaction.status != 'confirmed' or transaction.source != 'transaction_inferred':
+                continue
+            unit = self._units.get(transaction.instance_id)
+            if (unit is None or unit.presence in ('missing', 'conflict')
+                    or unit.position != transaction.position
+                    or unit.stable_name != transaction.name):
+                if unit is not None and unit.identity_source == 'transaction_inferred':
+                    self._units[unit.instance_id] = replace(
+                        unit, stable_name=None, identity_source=None,
+                        identity_status='unknown', identity_confidence=0.0,
+                    )
+                self._transactions[action_id] = replace(
+                    transaction, status='confirmed_unlinked', position=None,
+                    instance_id=None, source=None,
+                )
 
     def mark_stale(self):
         if self._snapshot is None or self._snapshot.freshness == 'stale':
@@ -629,6 +695,7 @@ class GameStateObserver:
         self._transaction_signatures = {}
         self._last_logged_signature = None
         self._last_error_type = None
+        self._seen_frames = set()
 
     @staticmethod
     def _signature_for(state):
@@ -641,14 +708,7 @@ class GameStateObserver:
 
     @staticmethod
     def _message_signature(state):
-        return (
-            state.match_id, state.round_index, state.phase, state.freshness,
-            tuple((unit.instance_id, unit.stable_name, unit.position, unit.identity_source)
-                  for unit in state.units),
-            tuple((tx.action_id, tx.status, tx.instance_id, tx.possible_merge)
-                  for tx in (*state.confirmed_actions, *state.pending_transactions)),
-            state.conflicts,
-        )
+        return state.match_id, GameStateObserver._render_state(state)
 
     def _event(self, event_type, state, data, *, frame_id=None):
         self.diagnostics.event(event_type, match_id=state.match_id,
@@ -668,15 +728,116 @@ class GameStateObserver:
     def record_transaction(self, result, *, name=None, cost=None):
         changed = self.tracker.record_transaction(result, name=name, cost=cost)
         if changed and self.previous is not None:
-            transaction = self.tracker._transactions[result.action_id]
-            self._transaction_event(transaction, self.previous, frame_id=result.frame_after)
+            state = self.tracker._snapshot
+            if state is not None:
+                transaction = self.tracker._transactions[result.action_id]
+                self._transaction_event(transaction, state, frame_id=result.frame_after)
+                if state is not self.previous:
+                    self._publish_state(state)
         return changed
 
-    def observe(self, frame, *, phase=None, match_id=None, round_index=None, frame_id=None):
+    def begin_transaction(self, action_id, action_type='purchase'):
+        self.tracker.begin_transaction(action_id, action_type)
+
+    @staticmethod
+    def _render_state(state):
+        units = {unit.instance_id: unit for unit in state.units}
+        field_units = [cell for cell in state.field_cells
+                       if cell.occupancy == 'occupied' and cell.ownership != 'enemy']
+        bench_units = [slot for slot in state.bench_slots if slot.occupancy == 'occupied']
+        bench_by_index = {slot.index: slot for slot in state.bench_slots}
+
+        def label(instance_id, observed_name, observed_stars):
+            unit = units.get(instance_id)
+            name = observed_name or (unit.stable_name if unit else None) or 'Unknown'
+            source = ('visual' if observed_name or (unit and unit.identity_source == 'visual')
+                      else 'history' if unit and unit.identity_source == 'transaction_inferred'
+                      else None)
+            stars = observed_stars if observed_stars is not None else (unit.stars if unit else None)
+            suffix = f' {stars}*' if stars is not None else ''
+            suffix += f' [{source}]' if source else ''
+            return f'{name}{suffix}'
+
+        phase = (state.phase or 'unknown').upper()
+        formation = ('FIELD (last saved formation; battle positions move independently)'
+                     if state.phase == 'battle' else f'FIELD ({len(field_units)})')
+        lines = [f'[STATE] Round {state.round_index or "?"} | {phase}', formation]
+        for cell in field_units:
+            lines.append(f'  Cell {cell.cell_index:02d}: '
+                         f'{label(cell.unit_instance_id, cell.observed_name, cell.stars)}')
+        for cell in state.field_cells:
+            if cell.occupancy == 'unknown':
+                lines.append(f'  Cell {cell.cell_index:02d}: Uncertain')
+        lines.append(f'BENCH ({len(bench_units)}/5):')
+        for index in range(5):
+            slot = bench_by_index.get(index)
+            if slot is None:
+                value = 'Uncertain'
+            elif slot.occupancy == 'occupied':
+                value = label(slot.unit_instance_id, slot.observed_name, slot.stars)
+            else:
+                value = 'Empty' if slot.occupancy == 'empty' else 'Uncertain'
+            lines.append(f'  Slot {index}: {value}')
+        visible_units = [unit for unit in state.units
+                         if unit.position is not None and unit.team != 'enemy']
+        visual = sum(unit.identity_source == 'visual' and unit.stable_name is not None
+                     for unit in visible_units)
+        history = sum(unit.identity_source == 'transaction_inferred'
+                      and unit.stable_name is not None for unit in visible_units)
+        lines.extend((f'TOTAL: {len(field_units) + len(bench_units)}',
+                      f'Visual: {visual} | History: {history} | Unknown: '
+                      f'{len(visible_units) - visual - history}',
+                      f'Conflicts: {len(state.conflicts)}'))
+        return '\n'.join(lines)
+
+    def _publish_state(self, state, *, new_match=False):
+        old_units = {unit.instance_id: unit for unit in (self.previous.units if self.previous else ())}
+        for unit in state.units:
+            old = old_units.get(unit.instance_id)
+            if ((unit.name is not None and (old is None or old.name != unit.name))
+                    or (old is not None and old.name is not None and unit.name is None)):
+                self._event('unit_identity_updated', state, {
+                    'instance_id': unit.instance_id, 'from': old.name if old else None,
+                    'to': unit.name, 'source': unit.source,
+                    'last_known_name': unit.last_known_name,
+                    'identity_status': unit.identity_status,
+                    'confidence': unit.identity_confidence,
+                })
+            if unit.position is not None and (old is None or old.position != unit.position):
+                self._event('unit_position_updated', state, {
+                    'instance_id': unit.instance_id, 'from': old.position if old else None,
+                    'to': unit.position, 'source': unit.source,
+                    'confidence': unit.confidence,
+                })
+        signature = self._signature_for(state)
+        if signature != self._signature:
+            self._event('game_state_snapshot' if new_match else 'game_state_changed',
+                        state, asdict(state))
+        previous_conflicts = self.previous.conflicts if self.previous else ()
+        if state.conflicts and state.conflicts != previous_conflicts:
+            self._event('game_state_conflict', state, {'conflicts': state.conflicts})
+        for transaction in (*state.confirmed_actions, *state.pending_transactions):
+            self._transaction_event(transaction, state)
+        message_signature = self._message_signature(state)
+        if message_signature != self._last_logged_signature:
+            logger.info('%s', self._render_state(state))
+            self._last_logged_signature = message_signature
+        self.previous = state
+        self._signature = signature
+
+    def observe(self, frame, *, phase=None, match_id=None, round_index=None, frame_id=None,
+                board=None):
         if frame is None:
             return None
+        frame_key = (match_id, frame_id)
+        if (self.previous is not None and self.previous.match_id == match_id
+                and frame_id is not None and self.previous.frame_id is not None
+                and frame_id <= self.previous.frame_id):
+            return self.previous
+        if frame_id is not None and frame_key in self._seen_frames:
+            return self.previous
         try:
-            board = self.board_reader.read(frame)
+            board = self.board_reader.read(frame) if board is None else board
             if phase is not None:
                 board.phase = phase
             field = self.field_reader.read(frame, match_id, round_index, frame_id, phase)
@@ -701,50 +862,11 @@ class GameStateObserver:
         if new_match:
             self._transaction_signatures.clear()
             self._last_logged_signature = None
-        signature = self._signature_for(state)
         if new_match:
-            self._event('game_state_snapshot', state, asdict(state))
-        elif signature != self._signature:
-            self._event('game_state_changed', state, asdict(state))
-        previous_conflicts = self.previous.conflicts if self.previous else ()
-        if state.conflicts and state.conflicts != previous_conflicts:
-            self._event('game_state_conflict', state, {'conflicts': state.conflicts})
-
-        old_units = {unit.instance_id: unit for unit in (self.previous.units if self.previous else ())}
-        for unit in state.units:
-            old = old_units.get(unit.instance_id)
-            if ((unit.name is not None and (old is None or old.name != unit.name))
-                    or (old is not None and old.name is not None and unit.name is None)):
-                self._event('unit_identity_updated', state, {
-                    'instance_id': unit.instance_id, 'from': old.name if old else None,
-                    'to': unit.name, 'source': unit.source,
-                    'last_known_name': unit.last_known_name,
-                    'identity_status': unit.identity_status,
-                    'confidence': unit.confidence,
-                })
-            if unit.position is not None and (old is None or old.position != unit.position):
-                self._event('unit_position_updated', state, {
-                    'instance_id': unit.instance_id, 'from': old.position if old else None,
-                    'to': unit.position, 'source': unit.source,
-                    'confidence': unit.confidence,
-                })
-        transactions = (*state.confirmed_actions, *state.pending_transactions)
-        for transaction in transactions:
-            self._transaction_event(transaction, state)
-
-        message_signature = self._message_signature(state)
-        if message_signature != self._last_logged_signature:
-            visual = sum(unit.identity_source == 'visual' and unit.stable_name is not None
-                         for unit in state.units)
-            inferred = sum(unit.identity_source == 'transaction_inferred'
-                           and unit.stable_name is not None for unit in state.units)
-            unknown = len(state.units) - visual - inferred
-            roster = ', '.join(unit.stable_name or '?' for unit in state.units) or 'empty'
-            logger.info('[STATE] %s | visual=%d history=%d unknown=%d conflicts=%d',
-                        roster, visual, inferred, unknown, len(state.conflicts))
-            self._last_logged_signature = message_signature
-        self.previous = state
-        self._signature = signature
+            self._seen_frames.clear()
+        if frame_id is not None:
+            self._seen_frames.add(frame_key)
+        self._publish_state(state, new_match=new_match)
         return state
 
     def mark_stale(self):

@@ -325,6 +325,8 @@ class DeployPlannerExecutionTests(unittest.TestCase):
                             updated: [ShopCard('archer', 1, (100, 100), slot_index=0)]},
         )
         planner.diagnostics = Mock(enabled=True)
+        planner.diagnostics._match_id = None
+        planner.diagnostics._round_index = None
         planner.diagnostics.new_action_id.return_value = 'action-observed'
         planner.diagnostics.frame_id.return_value = 2
         planner.diagnostics.record_frame.return_value = 1
@@ -337,6 +339,14 @@ class DeployPlannerExecutionTests(unittest.TestCase):
         self.assertEqual(state.purchases, ['knight'])
         self.assertFalse(planner.verify_actions)
         self.assertEqual(adb.screenshots, 1)
+        observation_calls = observer.observe.call_args_list
+        self.assertEqual([call.args[0] for call in observation_calls], [initial, updated])
+        self.assertEqual([call.kwargs['frame_id'] for call in observation_calls], [1, 2])
+        self.assertEqual([call.kwargs['board'].phase for call in observation_calls],
+                         ['deploy', 'deploy'])
+        self.assertEqual([item[0] for item in observer.mock_calls],
+                         ['observe', 'begin_transaction', 'observe', 'record_transaction'])
+        self.assertEqual(observer.mock_calls[1].args, ('action-observed', 'purchase'))
         verified = observer.record_transaction.call_args.args[0]
         self.assertEqual(verified.status.value, 'CONFIRMED')
         self.assertEqual(verified.action_id, 'action-observed')

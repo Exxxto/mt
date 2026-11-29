@@ -188,6 +188,87 @@ class GameStateTrackerTests(unittest.TestCase):
         self.assertEqual(purchased.identity_status, 'inferred')
         self.assertNotIn(purchased.instance_id, state.readiness['sale_candidates'])
 
+    def test_transaction_links_immediately_to_already_observed_purchase_frame(self):
+        self.observe(field_observation(), frame_id=1)
+        observed_after = self.observe(field_observation({9: (None, 'own')}), frame_id=2)
+
+        self.tracker.record_transaction(purchase(), name='archer', cost=2)
+
+        action = self.tracker._snapshot.confirmed_actions[0]
+        self.assertEqual(action.status, 'confirmed')
+        self.assertEqual(action.position, ('field', 9))
+        self.assertEqual(action.instance_id, observed_after.units[0].instance_id)
+
+    def test_transaction_inferred_identity_survives_continuous_presence(self):
+        self.observe(field_observation(), frame_id=1)
+        self.observe(field_observation({9: (None, 'own')}), frame_id=2)
+        self.tracker.record_transaction(purchase(), name='archer', cost=2)
+
+        for frame_id in range(3, 9):
+            state = self.observe(field_observation({9: (None, 'own')}), frame_id=frame_id)
+
+        unit = next(unit for unit in state.units if unit.position == ('field', 9))
+        self.assertEqual(unit.stable_name, 'archer')
+        self.assertEqual(unit.identity_source, 'transaction_inferred')
+        self.assertIsNone(unit.name)
+
+    def test_contradictory_visual_name_unlinks_transaction_identity(self):
+        self.observe(field_observation(), frame_id=1)
+        self.observe(field_observation({9: (None, 'own')}), frame_id=2)
+        self.tracker.record_transaction(purchase(), name='archer', cost=2)
+
+        state = self.observe(field_observation({9: ('knight', 'own')}), frame_id=3)
+
+        self.assertEqual(state.confirmed_actions[0].status, 'confirmed_unlinked')
+        self.assertIsNone(state.confirmed_actions[0].instance_id)
+        self.assertEqual(state.units[0].stable_name, 'knight')
+        self.assertEqual(state.units[0].identity_source, 'visual')
+
+    def test_sequential_purchases_reconcile_before_the_next_frame_pair(self):
+        self.observe(field_observation({2: ('barbarian', 'own')}), frame_id=1)
+        self.observe(field_observation({2: ('barbarian', 'own'), 17: (None, 'own')}),
+                     frame_id=2)
+        self.tracker.record_transaction(purchase('musketeer-buy'), name='musketeer', cost=3)
+        first = self.tracker._snapshot.confirmed_actions[0]
+
+        self.observe(field_observation({2: ('barbarian', 'own'), 17: (None, 'own')}),
+                     frame_id=3)
+        second_result = purchase('barbarian-buy')
+        second_result = replace(second_result, frame_before=2, frame_after=3)
+        self.tracker.record_transaction(second_result, name='barbarian', cost=2)
+        state = self.tracker._snapshot
+
+        self.assertEqual(first.position, ('field', 17))
+        self.assertEqual(state.confirmed_actions[0].instance_id, first.instance_id)
+        self.assertIsNone(state.confirmed_actions[1].instance_id)
+        self.assertTrue(all(unit.stable_name != 'barbarian'
+                            for unit in state.units if unit.position == ('field', 17)))
+
+    def test_next_purchase_closes_previous_unlinked_purchase_window(self):
+        self.observe(field_observation({2: ('barbarian', 'own')}), frame_id=1)
+        self.observe(field_observation({2: ('barbarian', 'own')}), frame_id=2)
+        first = replace(purchase('first-buy'), frame_before=1, frame_after=2)
+        self.tracker.record_transaction(first, name='boss_bandit', cost=4)
+
+        self.tracker.begin_transaction('second-buy')
+        state = self.observe(field_observation({2: ('barbarian', 'own'), 3: (None, 'own')}),
+                             frame_id=3)
+
+        self.assertEqual(state.confirmed_actions[0].status, 'confirmed_unlinked')
+        self.assertIsNone(state.confirmed_actions[0].instance_id)
+        self.assertIsNone(next(unit for unit in state.units
+                               if unit.position == ('field', 3)).stable_name)
+
+    def test_duplicate_frame_id_is_not_a_new_observation(self):
+        observer = GameStateObserverTests().observer()
+        frame = GameStateObserverTests.frame()
+
+        observer.observe(frame, phase='deploy', match_id='match-1', frame_id=5)
+        observer.observe(frame, phase='deploy', match_id='match-1', frame_id=4)
+        observer.observe(frame, phase='deploy', match_id='match-1', frame_id=5)
+
+        observer.board_reader.read.assert_called_once_with(frame)
+
     def test_purchase_uses_frame_before_when_verification_arrives_after_frame_after(self):
         self.observe(field_observation({4: ('knight', 'own')}), frame_id=1)
         self.observe(field_observation({4: ('knight', 'own'), 9: (None, 'own')}), frame_id=2)
@@ -375,6 +456,60 @@ class GameStateObserverTests(unittest.TestCase):
         self.assertEqual(events.count('game_state_snapshot'), 1)
         self.assertEqual(events.count('game_state_changed'), 0)
         observer.board_reader.read.assert_has_calls([unittest.mock.call(frame)] * 2)
+
+    def test_purchase_frame_reuses_board_observation_from_action_verifier(self):
+        observer = self.observer()
+        frame = self.frame()
+        board = BoardState(phase='deploy', elixir=3, own_units=2)
+
+        state = observer.observe(frame, phase='deploy', match_id='match-1', frame_id=4,
+                                 board=board)
+
+        observer.board_reader.read.assert_not_called()
+        self.assertEqual(state.elixir, 3)
+        self.assertEqual(state.observed_unit_count, 2)
+
+    def test_terminal_message_shows_field_bench_and_uncertain_slots(self):
+        from unittest.mock import Mock, patch
+        observer = self.observer(Mock(enabled=True))
+        state = GameStateTracker().observe(
+            BoardState(phase='deploy', elixir=5, own_units=2),
+            field_observation({0: ('knight', 'own'), 17: (None, 'own')}, unknown=(8,)),
+            bench_observation({0: 'archer'}, unknown=(2,)),
+            match_id='match-1', round_index=4, frame_id=10,
+        )
+
+        message = observer._render_state(state)
+
+        self.assertIn('FIELD (2)', message)
+        self.assertIn('Cell 00: knight [visual]', message)
+        self.assertIn('Cell 17: Unknown', message)
+        self.assertIn('Cell 08: Uncertain', message)
+        self.assertIn('BENCH (1/5)', message)
+        self.assertEqual(message.count('  Slot '), 5)
+        self.assertIn('Slot 0: archer [visual]', message)
+        self.assertIn('Slot 1: Empty', message)
+        self.assertIn('Slot 2: Uncertain', message)
+        self.assertNotIn('*', message)
+
+    def test_battle_message_labels_saved_formation(self):
+        tracker = GameStateTracker()
+        deploy = tracker.observe(BoardState(phase='deploy', own_units=1),
+                                 field_observation({4: ('knight', 'own')}),
+                                 bench_observation(), match_id='match-1', round_index=1,
+                                 frame_id=1)
+        battle = tracker.observe(BoardState(phase='battle', own_units=1),
+                                 field_observation({9: ('archer', 'enemy'),
+                                                    10: ('knight', 'own')}, phase='battle'),
+                                 bench_observation(), match_id='match-1', round_index=1,
+                                 frame_id=2)
+
+        message = GameStateObserver._render_state(battle)
+
+        self.assertIn('FIELD (last saved formation; battle positions move independently)', message)
+        self.assertIn('Cell 04: knight [visual]', message)
+        self.assertNotIn('Cell 10:', message)
+        self.assertEqual(deploy.field_cells[4].cell_index, battle.field_cells[4].cell_index)
 
     def test_new_match_emits_a_new_snapshot_instead_of_carrying_previous_state(self):
         observer = self.observer()

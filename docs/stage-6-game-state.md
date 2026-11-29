@@ -43,6 +43,39 @@ An offline replay used the actual `BoardReader`, `FieldReader`, and `BenchReader
 
 Each table row is a complete recorded match. Unit tests provide additional transition and reconciliation coverage across cases not present in those matches.
 
+## Stage 6.2: purchase-frame synchronization
+
+`DeployPlanner` now sends the existing pre-purchase and post-purchase screenshots to `GameStateObserver`. Post-purchase frames are read before the verifier result is reconciled, and the transaction is saved before the planner can start another purchase. The planner passes its existing phase, elixir, shop-card, and unit-count reads into the observer so it does not repeat the more expensive board scan. Field and bench readers still inspect the same screenshot. Repeated or out-of-order `frame_id` values are not processed as new observations, and the next purchase closes any previous unlinked purchase window.
+
+A confirmed purchase is linked only when the before/after observations show one unique newly occupied position. If the post-action frame is obscured, several positions change, or a merge is possible, the action stays unlinked. An inferred identity remains attached to the same continuously observed instance beyond the short visual-name hysteresis window. A disappearance, replacement, conflicting visual name, or later action that makes attribution ambiguous removes the historical link. Historical names remain distinct from visual names and do not enable sale, movement, or merge readiness.
+
+The terminal state block lists occupied field cells and all five bench slots. `Empty`, occupied `Unknown`, and `Uncertain` remain distinct. Names show `[visual]` or `[history]`; stars appear only when observed. In battle, FIELD is labeled as the last saved deploy formation. The block is emitted when its visible text changes; the JSONL diagnostics retain the full snapshots and confidence values.
+
+### Recorded-session check
+
+Session `session-ea952a78605d45ea80cbf4494401d795` contains 609 events and 101 saved PNGs. Replay processed the images in JSONL arrival order. The before run gave the observer only the outer-loop frames it had received before this change. The after run also delivered saved planner/verifier frames as they arrived and reused the verifier's board observations.
+
+| Measure | Before | After |
+| --- | ---: | ---: |
+| Confirmed purchases | 8 | 8 |
+| Linked confirmed purchases | 2 | 1 |
+| Confirmed unlinked purchases | 6 | 7 |
+| Final visually identified units | 0 | 1 |
+| Final transaction-inferred units | 2 | 1 |
+| Final unknown units | 4 | 5 |
+| Conflicts | 0 | 0 |
+| Terminal state blocks in replay | 15 | 28 |
+| Frames passed to the observer | 77 | 100 |
+| Missing saved PNGs | 0 | 0 |
+
+The lower linked count is deliberate: inspection of the original screenshots showed that two old links were assigned after later actions. The Musketeer purchase (`action-000002`) is now linked to the unique new occupant at field cell 17 in frame 6. The Barbarian purchase (`action-000003`) remains unlinked: frame 4 already shows a Barbarian at cell 2, and frame 7 shows a merge effect there without a unique new position. Later Boss Bandit and Knight purchases also remain unlinked when their own before/after frames do not establish a new position. The frame-89 bench crop independently confirms a visually recognized Knight.
+
+The field reader loaded 20 field templates and the bench reader loaded 22 templates from the project on D:. `templates/empty_bench.png` also loaded. There is no `musketeer.png` in either template directory, and no `boss_bandit.png`; the shop can recognize these names, but the field and bench template readers cannot. On the original frame-6 crop, the best available field template scored 0.411, with a 0.410 runner-up. For the existing Barbarian template, field scores ranged from 0.740 to 0.901 on frames 4–8, below the 0.930 single-template threshold; the corresponding bench-template scores were 0.732–0.793, below the 0.840 cross-template threshold. The missing templates and mismatched in-game poses explain the weak visual naming; no thresholds or models were changed. Local crop/reference sheets are in `.superpowers/sdd/2026-11-29-stage-6_2/` and are not part of the commit.
+
+On the 22 unique action-frame IDs in the purchase replay, `FieldReader` averaged 42 ms, `BenchReader` 9 ms, and the full observer call 52 ms; the observer made no `BoardReader` calls for these frames. The recorded verifier averaged 2,123 ms per purchase, and the original attempt-to-result interval averaged 2,124 ms (p95 2,731 ms). The new field/bench pass adds about 52 ms to an action frame and uses no additional ADB capture. The original session recorded eight long iteration pauses, from 5.3 to 11.1 seconds; replay does not change those historical measurements.
+
+The complete suite passed with 270 tests. No geometry, action coordinates, purchase choices, collection behavior, dependencies, or ML artifacts changed. Names without templates, stars, and some confirmed purchases remain unknown by design.
+
 Known limits: unit-star recognition is not currently available in the field/bench readers, so stars generally remain unknown; `unit_limit` is reported as `null` because no limit detector exists; field/bench visual identity depends on the configured local templates. These limits preserve uncertainty rather than fabricating values.
 
 Run the project suite with:
