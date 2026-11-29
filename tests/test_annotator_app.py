@@ -251,6 +251,25 @@ class AnnotatorQueueTests(unittest.TestCase):
             self.assertEqual(app.save_status_var.set.call_args.args[0], "Ошибка сохранения: disk full")
             showerror.assert_called_once()
 
+    def test_close_stays_open_when_saving_fails_and_close_is_declined(self):
+        app = object.__new__(AnnotatorApp)
+        app._save_state = Mock(return_value=False)
+        app.root = Mock()
+        with patch("tools.annotator.app.messagebox.askyesno", return_value=False) as confirm:
+            app._close()
+        confirm.assert_called_once()
+        app.root.destroy.assert_not_called()
+
+    def test_close_saves_before_destroying_window(self):
+        app = object.__new__(AnnotatorApp)
+        app._save_state = Mock(return_value=True)
+        app.root = Mock()
+        with patch("tools.annotator.app.messagebox.askyesno") as confirm:
+            app._close()
+        app._save_state.assert_called_once()
+        confirm.assert_not_called()
+        app.root.destroy.assert_called_once()
+
     def test_settings_write_failure_does_not_claim_all_changes_saved(self):
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)
