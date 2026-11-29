@@ -168,6 +168,58 @@ class CardIdentifier:
         return {"name": name, "inliers": inliers, "score": score,
                 "method": "sift_clahe"}
 
+    def identify_ranked_detailed(self, tile, min_inliers=12, min_corr=0.45,
+                                 use_clahe=False):
+        """Return leading SIFT candidates, optionally from CLAHE-normalized input."""
+        if tile is None or tile.size == 0:
+            return {"name": None, "inliers": 0, "score": None,
+                    "method": "sift", "candidates": []}
+        gray = cv2.cvtColor(tile, cv2.COLOR_BGR2GRAY)
+        if use_clahe:
+            gray = self.clahe.apply(gray)
+            descriptors, art_gray = self.clahe_descriptors, self.clahe_gray
+            method = "sift_clahe"
+        else:
+            descriptors, art_gray = self.descriptors, self.art_gray
+            method = "sift"
+        candidates = self._rank(gray, descriptors, art_gray)
+        best = next((item for item in candidates
+                     if item["inliers"] >= min_inliers
+                     and item["score"] >= min_corr), None)
+        leading = candidates[0] if candidates else None
+        return {
+            "name": best["name"] if best else None,
+            "inliers": leading["inliers"] if leading else 0,
+            "score": leading["score"] if leading else None,
+            "method": method,
+            "candidates": candidates,
+        }
+
+    def _rank(self, tile_gray, descriptors, art_gray):
+        keypoints, desc = self.sift.detectAndCompute(tile_gray, None)
+        if desc is None or len(keypoints) < 8:
+            return []
+
+        candidates = []
+        for name, (art_kp, art_desc) in descriptors.items():
+            matches = self.matcher.knnMatch(art_desc, desc, k=2)
+            good = [m for pair in matches if len(pair) == 2
+                    for m, n in [pair] if m.distance < 0.75 * n.distance]
+            if len(good) < 8:
+                continue
+            src = np.float32([art_kp[m.queryIdx].pt for m in good]).reshape(-1, 1, 2)
+            dst = np.float32([keypoints[m.trainIdx].pt for m in good]).reshape(-1, 1, 2)
+            homography, mask = cv2.findHomography(src, dst, cv2.RANSAC, 5.0)
+            if homography is None or mask is None:
+                continue
+            score = self._warp_correlation(art_gray[name], homography, tile_gray)
+            if score is not None:
+                candidates.append({"name": name, "inliers": int(mask.sum()),
+                                   "score": score})
+        return sorted(candidates,
+                      key=lambda item: (item["score"], item["inliers"]),
+                      reverse=True)
+
     def _identify(self, tile_gray, descriptors, art_gray, min_inliers, min_corr):
         gray = tile_gray
         keypoints, desc = self.sift.detectAndCompute(gray, None)
