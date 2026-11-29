@@ -1,3 +1,4 @@
+import hashlib
 import json
 import tempfile
 import unittest
@@ -11,6 +12,7 @@ from tools.annotator.data import (
     discover_frames,
     image_to_canvas,
     load_annotations,
+    load_annotations_snapshot,
     make_image_record,
     new_annotation,
     normalize_bbox,
@@ -174,6 +176,32 @@ class AnnotatorDataTests(unittest.TestCase):
         self.assertEqual(set(counts), set(UNITS))
         self.assertEqual(counts["barbarian"], 3)
         self.assertEqual(counts["archer"], 0)
+
+    def test_save_annotations_keeps_a_backup_of_the_previous_json(self):
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / "annotations.json"
+            image = Path(directory) / "frame.png"
+            image.write_bytes(b"fixture")
+            record = make_image_record(image, 10, 10)
+            save_annotations(path, [record])
+            previous = path.read_bytes()
+            record["status"] = "complete"
+            save_annotations(path, [record])
+            previous_complete = path.read_bytes()
+            record["status"] = "in_progress"
+            save_annotations(path, [record])
+            backups = list((Path(directory) / "backups").glob("annotations-*.json"))
+            self.assertEqual({backup.read_bytes() for backup in backups},
+                             {previous, previous_complete})
+
+    def test_load_snapshot_returns_hash_for_the_exact_loaded_json(self):
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / "annotations.json"
+            record = make_image_record("frame.png", 10, 10)
+            save_annotations(path, [record])
+            loaded, saved_hash = load_annotations_snapshot(path)
+            self.assertEqual(loaded, [record])
+            self.assertEqual(saved_hash, hashlib.sha256(path.read_bytes()).hexdigest())
 
 
 if __name__ == "__main__":

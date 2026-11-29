@@ -15,8 +15,8 @@ from PIL import Image, ImageTk, UnidentifiedImageError
 
 from .data import (CATALOG, UNITS, add_annotation, annotation_counts, canvas_to_image,
                    default_workspace, delete_annotation, discover_frames, filtered_record_indices,
-                   image_to_canvas, load_annotations, make_image_record, new_annotation,
-                   normalize_bbox, save_annotations, update_annotation)
+                   image_to_canvas, load_annotations_snapshot, make_image_record, new_annotation,
+                   normalize_bbox, save_annotations, save_json, update_annotation)
 from .export import export_dataset
 from .interaction import DragSelection
 from .recycle import move_to_recycle_bin
@@ -52,7 +52,7 @@ class AnnotatorApp:
         self.settings_path = self.workspace / "settings.json"
         self.split_manifest_path = self.workspace / "match_splits.json"
         self.workspace.mkdir(parents=True, exist_ok=True)
-        self.records = load_annotations(self.annotations_path)
+        self.records, self._saved_annotations_hash = load_annotations_snapshot(self.annotations_path)
         self.current_index = 0
         self.current_folder = None
         self.source_image = None
@@ -73,6 +73,7 @@ class AnnotatorApp:
         self.zone_var = tk.StringVar(value="Поле")
         self.unit_var = tk.StringVar(value=next(iter(UNITS.values())))
         self.status_var = tk.StringVar(value="Выберите папку с записями или изображениями")
+        self.save_status_var = tk.StringVar(value="")
         self.position_var = tk.StringVar(value="Кадр 0 из 0 · всего 0 · завершено 0 · осталось 0")
         self.statistics_window = None
         self._build_ui()
@@ -110,6 +111,8 @@ class AnnotatorApp:
         self.filter_box.pack(side="left", padx=6)
         self.filter_box.bind("<<ComboboxSelected>>", lambda _event: self._filter_changed())
         ttk.Label(toolbar, textvariable=self.status_var).pack(side="left", padx=12)
+        ttk.Label(toolbar, textvariable=self.save_status_var, foreground="#237a35").pack(
+            side="right", padx=8)
 
         content = ttk.Frame(self.root, padding=(8, 0, 8, 8))
         content.pack(fill="both", expand=True)
@@ -251,13 +254,21 @@ class AnnotatorApp:
         self.status_var.set(f"Добавлено кадров: {added}")
 
     def _save_state(self):
-        save_annotations(self.annotations_path, self.records)
-        settings = {"last_image_id": self.current.get("image_id") if self.current else None,
-                    "source_folder": str(self.current_folder) if self.current_folder else None}
-        self.settings_path.parent.mkdir(parents=True, exist_ok=True)
-        temporary = self.settings_path.with_suffix(".tmp")
-        temporary.write_text(json.dumps(settings, ensure_ascii=False, indent=2), encoding="utf-8")
-        os.replace(temporary, self.settings_path)
+        self.save_status_var.set("")
+        try:
+            self._saved_annotations_hash = save_annotations(
+                self.annotations_path, self.records,
+                expected_hash=self._saved_annotations_hash, check_expected=True)
+            settings = {"last_image_id": self.current.get("image_id") if self.current else None,
+                        "source_folder": str(self.current_folder) if self.current_folder else None}
+            save_json(self.settings_path, settings)
+        except (OSError, TypeError, ValueError, RuntimeError) as error:
+            message = f"Ошибка сохранения: {error}"
+            self.save_status_var.set(message)
+            messagebox.showerror("Ошибка сохранения", f"Не удалось сохранить разметку: {error}")
+            return False
+        self.save_status_var.set("Все изменения сохранены")
+        return True
 
     def _show_current(self):
         if self.source_image:
@@ -724,11 +735,9 @@ class AnnotatorApp:
         messagebox.showinfo("Экспорт YOLO готов", message)
 
     def _close(self):
-        try:
-            self._save_state()
-        except OSError as error:
-            if not messagebox.askyesno("Ошибка сохранения", f"Не удалось сохранить разметку:\n{error}\nЗакрыть всё равно?"):
-                return
+        if not self._save_state() and not messagebox.askyesno(
+                "Ошибка сохранения", "Изменения не сохранены. Закрыть приложение всё равно?"):
+            return
         self.root.destroy()
 
 

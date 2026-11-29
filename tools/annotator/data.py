@@ -7,7 +7,10 @@ import json
 import math
 import os
 import random
+import shutil
 import tempfile
+import time
+from contextlib import contextmanager
 import uuid
 from pathlib import Path
 from typing import Iterable
@@ -96,34 +99,85 @@ def delete_annotation(record: dict, annotation_id: str) -> bool:
     return True
 
 
-def _atomic_json(path: Path, value: object) -> None:
+@contextmanager
+def _json_file_lock(path: Path):
+    lock_path = path.with_name(f".{path.name}.lock")
+    with lock_path.open("a+b") as lock:
+        lock.seek(0, os.SEEK_END)
+        if lock.tell() == 0:
+            lock.write(b"\0")
+            lock.flush()
+        lock.seek(0)
+        if os.name == "nt":
+            import msvcrt
+            msvcrt.locking(lock.fileno(), msvcrt.LK_LOCK, 1)
+        else:
+            import fcntl
+            fcntl.flock(lock.fileno(), fcntl.LOCK_EX)
+        try:
+            yield
+        finally:
+            if os.name == "nt":
+                lock.seek(0)
+                msvcrt.locking(lock.fileno(), msvcrt.LK_UNLCK, 1)
+            else:
+                fcntl.flock(lock.fileno(), fcntl.LOCK_UN)
+
+
+def _atomic_json(path: Path, value: object, *, expected_hash=None, check_expected=False) -> str:
     path.parent.mkdir(parents=True, exist_ok=True)
-    temporary = None
-    try:
-        with tempfile.NamedTemporaryFile("w", encoding="utf-8", dir=path.parent,
-                                         prefix=f".{path.name}.", suffix=".tmp", delete=False) as stream:
-            temporary = Path(stream.name)
-            json.dump(value, stream, ensure_ascii=False, indent=2)
-            stream.flush()
-            os.fsync(stream.fileno())
-        os.replace(temporary, path)
-    finally:
-        if temporary is not None:
-            temporary.unlink(missing_ok=True)
+    with _json_file_lock(path):
+        current_hash = hashlib.sha256(path.read_bytes()).hexdigest() if path.exists() else None
+        if check_expected and current_hash != expected_hash:
+            raise RuntimeError("annotations.json изменён другой копией приложения; перезапустите аннотатор.")
+        temporary = None
+        try:
+            with tempfile.NamedTemporaryFile("w", encoding="utf-8", dir=path.parent,
+                                             prefix=f".{path.name}.", suffix=".tmp", delete=False) as stream:
+                temporary = Path(stream.name)
+                json.dump(value, stream, ensure_ascii=False, indent=2)
+                stream.flush()
+                os.fsync(stream.fileno())
+            if path.exists():
+                backup_dir = path.parent / "backups"
+                backup_dir.mkdir(parents=True, exist_ok=True)
+                backup = backup_dir / f"{path.stem}-{time.time_ns()}{path.suffix}"
+                while backup.exists():
+                    backup = backup.with_name(f"{path.stem}-{time.time_ns()}{path.suffix}")
+                shutil.copy2(path, backup)
+            os.replace(temporary, path)
+            saved_hash = hashlib.sha256(path.read_bytes()).hexdigest()
+        finally:
+            if temporary is not None:
+                temporary.unlink(missing_ok=True)
+    return saved_hash
 
 
-def save_annotations(path: str | Path, records: list[dict]) -> None:
-    _atomic_json(Path(path), {"schema_version": SCHEMA_VERSION, "images": records})
+def save_annotations(path: str | Path, records: list[dict], *,
+                     expected_hash=None, check_expected: bool = False) -> str:
+    return _atomic_json(Path(path), {"schema_version": SCHEMA_VERSION, "images": records},
+                        expected_hash=expected_hash, check_expected=check_expected)
+
+
+
+def save_json(path: str | Path, value: object) -> str:
+    return _atomic_json(Path(path), value)
 
 
 def load_annotations(path: str | Path) -> list[dict]:
+    return load_annotations_snapshot(path)[0]
+
+
+def load_annotations_snapshot(path: str | Path) -> tuple[list[dict], str | None]:
     source = Path(path)
     if not source.exists():
-        return []
-    value = json.loads(source.read_text(encoding="utf-8"))
+        return [], None
+    with _json_file_lock(source):
+        raw = source.read_bytes()
+    value = json.loads(raw.decode("utf-8"))
     if value.get("schema_version") != SCHEMA_VERSION or not isinstance(value.get("images"), list):
         raise ValueError(f"Unsupported annotations file: {source}")
-    return value["images"]
+    return value["images"], hashlib.sha256(raw).hexdigest()
 
 
 def validate_annotations(records: list[dict], *, check_images: bool = False) -> list[str]:

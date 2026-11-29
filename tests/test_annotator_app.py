@@ -1,3 +1,4 @@
+import hashlib
 import tempfile
 import unittest
 from pathlib import Path
@@ -33,10 +34,12 @@ class AnnotatorDeleteFrameTests(unittest.TestCase):
         app.settings_path = root / "settings.json"
         app.current_folder = root
         app.status_var = Mock()
+        app.save_status_var = Mock()
         app._refresh_list = Mock()
         app._refresh_position = Mock()
         app._show_current = Mock()
         save_annotations(app.annotations_path, records)
+        app._saved_annotations_hash = hashlib.sha256(app.annotations_path.read_bytes()).hexdigest()
         return app
 
     def make_records(self, root):
@@ -208,3 +211,97 @@ class AnnotatorQueueTests(unittest.TestCase):
         app.filter_var.set.assert_called_once_with("Не размеченные")
         self.assertEqual(mode["value"], "Не размеченные")
         app._show_current.assert_called_once()
+
+    def _state_app(self, path, records):
+        app = object.__new__(AnnotatorApp)
+        app.annotations_path = path
+        app.settings_path = path.with_name("settings.json")
+        app.records = records
+        app.current_index = 0
+        app.current_folder = None
+        app.filter_var = Mock()
+        app.filter_var.get.return_value = "Все"
+        app.save_status_var = Mock()
+        app._saved_annotations_hash = (
+            hashlib.sha256(path.read_bytes()).hexdigest() if path.exists() else None)
+        return app
+
+    def test_save_state_shows_saved_only_after_json_files_are_written(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            path = root / "annotations.json"
+            record = make_image_record(root / "frame.png", 10, 10)
+            app = self._state_app(path, [record])
+            self.assertTrue(app._save_state())
+            app.records[0]["status"] = "complete"
+            self.assertTrue(app._save_state())
+            self.assertTrue(path.exists())
+            self.assertTrue(app.settings_path.exists())
+            self.assertEqual(len(list((root / "backups").glob("settings-*.json"))), 1)
+            app.save_status_var.set.assert_called_with("Все изменения сохранены")
+
+    def test_save_failure_is_visible_and_does_not_claim_saved(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            path = root / "annotations.json"
+            app = self._state_app(path, [make_image_record(root / "frame.png", 10, 10)])
+            with patch("tools.annotator.app.save_annotations", side_effect=OSError("disk full")) as save, patch(
+                    "tools.annotator.app.messagebox.showerror") as showerror:
+                self.assertFalse(app._save_state())
+            self.assertEqual(app.save_status_var.set.call_args.args[0], "Ошибка сохранения: disk full")
+            showerror.assert_called_once()
+
+    def test_settings_write_failure_does_not_claim_all_changes_saved(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            path = root / "annotations.json"
+            app = self._state_app(path, [make_image_record(root / "frame.png", 10, 10)])
+            with patch("tools.annotator.app.save_json", side_effect=OSError("settings disk full")), patch(
+                    "tools.annotator.app.messagebox.showerror") as showerror:
+                self.assertFalse(app._save_state())
+            self.assertEqual(app.save_status_var.set.call_args.args[0],
+                             "Ошибка сохранения: settings disk full")
+            self.assertTrue(path.exists())
+            self.assertFalse(app.settings_path.exists())
+            showerror.assert_called_once()
+
+    def test_stale_annotator_cannot_overwrite_a_newer_saved_snapshot(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            path = root / "annotations.json"
+            image = root / "frame.png"
+            Image.new("RGB", (10, 10), "white").save(image)
+            record = make_image_record(image, 10, 10)
+            save_annotations(path, [record])
+            first = self._state_app(path, load_annotations(path))
+            stale = self._state_app(path, load_annotations(path))
+            first.records[0]["annotations"].append({
+                "annotation_id": "box-1", "unit": "archer", "zone": "field", "bbox": [1, 1, 8, 8]})
+            self.assertTrue(first._save_state())
+            with patch("tools.annotator.app.messagebox.showerror"):
+                self.assertFalse(stale._save_state())
+            self.assertEqual(len(load_annotations(path)[0]["annotations"]), 1)
+            self.assertIn("annotations.json", stale.save_status_var.set.call_args.args[0])
+
+    def test_reopening_folder_merges_without_replacing_saved_annotations(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            first_image, second_image = root / "one.png", root / "two.png"
+            Image.new("RGB", (10, 10), "white").save(first_image)
+            Image.new("RGB", (10, 10), "white").save(second_image)
+            original = make_image_record(first_image, 10, 10)
+            original["status"] = "complete"
+            original["annotations"] = [{
+                "annotation_id": "box-1", "unit": "archer", "zone": "field", "bbox": [1, 1, 8, 8]}]
+            path = root / "annotations.json"
+            save_annotations(path, [original])
+            for _ in range(3):
+                app = self._state_app(path, load_annotations(path))
+                app.status_var = Mock()
+                app._show_current = Mock()
+                app._refresh_position = Mock()
+                app._load_folder(root)
+            saved = load_annotations(path)
+            self.assertEqual(len(saved), 2)
+            self.assertEqual(saved[0]["annotations"], original["annotations"])
+            self.assertEqual(saved[0]["status"], "complete")
