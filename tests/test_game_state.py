@@ -59,7 +59,7 @@ class GameStateTrackerTests(unittest.TestCase):
                            own_units=own_units)
         return self.tracker.observe(board, field, bench or bench_observation(frame_id=frame_id),
                                     match_id=match_id, round_index=round_index,
-                                    observed_at=float(frame_id))
+                                    observed_at=float(frame_id), frame_id=frame_id)
 
     def test_snapshot_has_twenty_cells_and_five_bench_slots(self):
         state = self.observe(field_observation())
@@ -116,6 +116,124 @@ class GameStateTrackerTests(unittest.TestCase):
         self.assertEqual(unit.last_known_position, ('field', 4))
         self.assertEqual(unit.presence, 'unknown')
 
+    def test_single_name_miss_keeps_bounded_stable_identity_separate_from_observation(self):
+        first = self.observe(field_observation({4: ('knight', 'own')}), frame_id=1)
+        lost = self.observe(field_observation({4: (None, 'own')}), frame_id=2)
+        unit = lost.units[0]
+        self.assertIsNone(unit.name)
+        self.assertEqual(unit.stable_name, 'knight')
+        self.assertEqual(unit.last_known_name, 'knight')
+        self.assertEqual(unit.last_confirmed_name, 'knight')
+        self.assertEqual(unit.identity_status, 'temporarily_unobserved')
+        self.assertEqual(unit.confirmation_age_frames, 1)
+        self.assertLess(unit.identity_confidence, first.units[0].identity_confidence)
+        restored = self.observe(field_observation({4: ('knight', 'own')}), frame_id=3)
+        self.assertEqual(restored.units[0].instance_id, first.units[0].instance_id)
+        self.assertEqual(restored.units[0].stable_name, 'knight')
+
+    def test_roster_change_between_frames_invalidates_the_replaced_slot_identity(self):
+        self.observe(field_observation({4: ('knight', 'own')}), frame_id=1)
+        replaced = self.observe(field_observation({4: ('archer', 'own')}), frame_id=2)
+        self.tracker.record_transaction(purchase('replace-slot'), name='archer', cost=2)
+        missed = self.observe(field_observation({4: (None, 'own')}), frame_id=3)
+        archer = next(unit for unit in missed.units if unit.instance_id == replaced.units[-1].instance_id)
+        self.assertIsNone(archer.stable_name)
+        self.assertEqual(archer.last_confirmed_name, 'archer')
+
+    def test_unconfirmed_identity_expires_after_short_recognition_gap(self):
+        self.observe(field_observation({4: ('knight', 'own')}), frame_id=1)
+        for frame_id in range(2, 7):
+            state = self.observe(field_observation({4: (None, 'own')}), frame_id=frame_id)
+        unit = state.units[0]
+        self.assertIsNone(unit.stable_name)
+        self.assertEqual(unit.last_known_name, 'knight')
+        self.assertEqual(unit.identity_status, 'unknown')
+
+    def test_princess_and_bomber_identity_survives_recorded_single_frame_misses(self):
+        field = {17: (None, 'own'), 16: (None, 'own'), 2: (None, 'own'),
+                 18: (None, 'own'), 1: (None, 'own'), 3: (None, 'own')}
+        self.observe(field_observation(field, frame_id=65),
+                     bench_observation({0: 'princess', 2: 'bomber'}, frame_id=65), frame_id=65)
+        states = []
+        for frame_id, princess, bomber in [
+                (66, 'princess', None), (67, 'princess', 'bomber'),
+                (71, 'princess', None), (72, 'princess', None),
+                (73, 'princess', 'bomber'), (74, 'princess', 'bomber'),
+                (75, None, 'bomber'), (76, 'princess', 'bomber')]:
+            bench = bench_observation({0: princess, 2: bomber}, frame_id=frame_id)
+            states.append(self.observe(field_observation(field, frame_id=frame_id), bench,
+                                       frame_id=frame_id))
+        by_position = {unit.position: unit for unit in states[-1].units}
+        princesses = [state.units for state in states]
+        self.assertTrue(all(next(u for u in units if u.position == ('bench', 0)).stable_name
+                            == 'princess' for units in princesses))
+        self.assertTrue(all(next(u for u in units if u.position == ('bench', 2)).stable_name
+                            == 'bomber' for units in princesses))
+        self.assertIsNone(next(u for u in states[6].units if u.position == ('bench', 0)).name)
+        self.assertEqual(len({u.instance_id for u in states[-1].units}), 8)
+
+    def test_purchase_links_to_single_new_occupied_slot_without_visual_name(self):
+        self.observe(field_observation({4: ('knight', 'own')}), frame_id=1)
+        self.tracker.record_transaction(purchase(), name='archer', cost=2)
+        state = self.observe(field_observation({4: ('knight', 'own'), 9: (None, 'own')}),
+                             frame_id=2)
+        action = state.confirmed_actions[0]
+        purchased = next(unit for unit in state.units if unit.position == ('field', 9))
+        self.assertEqual(action.status, 'confirmed')
+        self.assertEqual(action.position, ('field', 9))
+        self.assertEqual(action.instance_id, purchased.instance_id)
+        self.assertEqual(action.source, 'transaction_inferred')
+        self.assertIsNone(purchased.name)
+        self.assertEqual(purchased.stable_name, 'archer')
+        self.assertEqual(purchased.identity_status, 'inferred')
+        self.assertNotIn(purchased.instance_id, state.readiness['sale_candidates'])
+
+    def test_purchase_uses_frame_before_when_verification_arrives_after_frame_after(self):
+        self.observe(field_observation({4: ('knight', 'own')}), frame_id=1)
+        self.observe(field_observation({4: ('knight', 'own'), 9: (None, 'own')}), frame_id=2)
+        self.tracker.record_transaction(purchase(), name='archer', cost=2)
+        state = self.observe(field_observation({4: ('knight', 'own'), 9: (None, 'own')}),
+                             frame_id=3)
+        self.assertEqual(state.confirmed_actions[0].position, ('field', 9))
+        self.assertEqual(state.confirmed_actions[0].source, 'transaction_inferred')
+
+    def test_purchase_stays_unlinked_when_multiple_new_instances_appear(self):
+        self.observe(field_observation(), frame_id=1)
+        self.tracker.record_transaction(purchase(), name='archer', cost=2)
+        state = self.observe(field_observation({4: (None, 'own'), 9: (None, 'own')}), frame_id=2)
+        self.assertIsNone(state.confirmed_actions[0].instance_id)
+        self.assertTrue(all(unit.stable_name is None for unit in state.units))
+
+    def test_old_transaction_cannot_claim_a_unit_that_appears_outside_reconciliation_window(self):
+        self.observe(field_observation(), frame_id=1)
+        self.tracker.record_transaction(purchase(), name='archer', cost=2)
+        for frame_id in range(2, 7):
+            self.observe(field_observation(), frame_id=frame_id)
+        state = self.observe(field_observation({9: ('archer', 'own')}), frame_id=7)
+        self.assertIsNone(state.confirmed_actions[0].instance_id)
+
+    def test_missing_frame_before_snapshot_cannot_fall_back_to_a_recent_baseline(self):
+        for frame_id in range(1, 15):
+            self.observe(field_observation(), frame_id=frame_id)
+        self.tracker.record_transaction(purchase(), name='archer', cost=2)
+        state = self.observe(field_observation({9: ('archer', 'own')}), frame_id=15)
+        self.assertIsNone(state.confirmed_actions[0].instance_id)
+
+    def test_name_recognition_loss_does_not_create_possible_merge_conflict(self):
+        self.observe(field_observation({4: ('knight', 'own'), 9: ('knight', 'own')}), frame_id=1)
+        self.tracker.record_transaction(purchase(), name='knight', cost=2)
+        state = self.observe(field_observation({4: ('knight', 'own'), 9: (None, 'own')}), frame_id=2)
+        self.assertFalse(any('possible_merge_after_purchase' in item for item in state.conflicts))
+        self.assertFalse(state.confirmed_actions[0].possible_merge)
+
+    def test_transient_name_miss_changes_json_signature_but_not_terminal_state_signature(self):
+        first = self.observe(field_observation({4: ('knight', 'own')}), frame_id=1)
+        missed = self.observe(field_observation({4: (None, 'own')}), frame_id=2)
+        self.assertEqual(GameStateObserver._message_signature(first),
+                         GameStateObserver._message_signature(missed))
+        self.assertNotEqual(GameStateObserver._signature_for(first),
+                            GameStateObserver._signature_for(missed))
+
     def test_temporary_recognition_loss_can_recover_same_unique_instance(self):
         first = self.observe(field_observation({4: ('knight', 'own')}), frame_id=1)
         self.observe(field_observation(unknown=(4,)), frame_id=2)
@@ -150,13 +268,23 @@ class GameStateTrackerTests(unittest.TestCase):
         state = self.observe(field_observation({4: ('archer', 'own')}), frame_id=2)
         self.assertTrue(state.conflicts)
         self.assertTrue(any('identity' in conflict for conflict in state.conflicts))
+        self.assertEqual(state.readiness['sale_candidates'], ())
+
+    def test_stale_snapshot_cannot_keep_action_readiness(self):
+        state = self.observe(field_observation({4: ('knight', 'own')}), frame_id=1)
+        self.assertTrue(state.readiness['sale_candidates'])
+        stale = self.tracker.mark_stale()
+        self.assertEqual(stale.readiness['sale_candidates'], ())
+        self.assertEqual(stale.readiness['move_candidates'], ())
 
     def test_possible_merge_is_flagged_without_inferring_stars(self):
-        self.observe(field_observation({4: ('knight', 'own'), 9: ('knight', 'own')}), frame_id=1)
+        self.observe(field_observation({4: ('knight', 'own'), 9: ('knight', 'own')}),
+                     frame_id=1, own_units=2)
         self.tracker.record_transaction(purchase(), name='knight', cost=2)
-        state = self.observe(field_observation({4: ('knight', 'own')}), frame_id=2)
+        state = self.observe(field_observation({4: ('knight', 'own')}), frame_id=2, own_units=1)
         self.assertTrue(any('merge' in conflict for conflict in state.conflicts))
         self.assertTrue(all(unit.stars is None for unit in state.units))
+        self.assertEqual(state.readiness['sale_candidates'], ())
 
     def test_battle_motion_is_separate_from_deploy_formation(self):
         deploy = self.observe(field_observation({4: ('knight', 'own')}), frame_id=1)
@@ -165,6 +293,8 @@ class GameStateTrackerTests(unittest.TestCase):
         self.assertEqual(deploy.units[0].position, ('field', 4))
         self.assertEqual(battle.units[0].position, ('field', 4))
         self.assertEqual(battle.battle_units[0].position, ('field', 9))
+        self.assertEqual(battle.readiness['sale_candidates'], ())
+        self.assertEqual(battle.readiness['move_candidates'], ())
 
     def test_enemy_units_are_recorded_only_in_temporary_battle_observations(self):
         field = field_observation({9: ('archer', 'enemy')}, phase='battle')
@@ -319,6 +449,40 @@ class GameStateObserverTests(unittest.TestCase):
                        if call.args[0] == 'unit_identity_updated']
         self.assertEqual(event_calls[-1].kwargs['data']['to'], None)
         self.assertEqual(event_calls[-1].kwargs['data']['last_known_name'], 'knight')
+
+    def test_merge_conflict_is_active_for_a_bounded_window_and_emitted_once(self):
+        from unittest.mock import Mock
+        diagnostics = Mock(enabled=True)
+        board_reader = Mock()
+        board_reader.read.side_effect = [
+            BoardState(phase='deploy', elixir=5, own_units=2),
+            BoardState(phase='deploy', elixir=3, own_units=1),
+            BoardState(phase='deploy', elixir=3, own_units=1),
+            BoardState(phase='deploy', elixir=3, own_units=1),
+            BoardState(phase='deploy', elixir=3, own_units=1),
+            BoardState(phase='deploy', elixir=3, own_units=1),
+        ]
+        fields = Mock()
+        fields.read.side_effect = [
+            field_observation({4: ('knight', 'own'), 9: ('knight', 'own')}, frame_id=1),
+            *(field_observation({4: ('knight', 'own')}, frame_id=frame_id)
+              for frame_id in range(2, 7)),
+        ]
+        benches = Mock()
+        benches.read.side_effect = [bench_observation(frame_id=frame_id)
+                                    for frame_id in range(1, 7)]
+        observer = GameStateObserver(diagnostics, board_reader, GameStateTracker(), fields, benches)
+        observer.observe(object(), phase='deploy', match_id='match-1', frame_id=1)
+        observer.record_transaction(purchase('buy-merge'), name='knight', cost=2)
+        active = [observer.observe(object(), phase='deploy', match_id='match-1', frame_id=frame_id)
+                  for frame_id in range(2, 7)]
+        conflict_events = [call for call in diagnostics.event.call_args_list
+                           if call.args[0] == 'game_state_conflict']
+        self.assertEqual(len(conflict_events), 1)
+        self.assertTrue(active[0].confirmed_actions[0].possible_merge)
+        self.assertTrue(any('possible_merge_after_purchase' in item for item in active[0].conflicts))
+        self.assertFalse(any('possible_merge_after_purchase' in item for item in active[-1].conflicts))
+        self.assertTrue(active[-1].confirmed_actions[0].possible_merge)
 
     def test_observe_state_enables_diagnostics_and_tracker_from_cli(self):
         import sys
