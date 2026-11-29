@@ -19,13 +19,11 @@ from .data import (CATALOG, UNITS, add_annotation, canvas_to_image, default_work
                    select_diverse_frames, update_annotation)
 from .export import export_dataset
 from .interaction import DragSelection
+from .recycle import move_to_recycle_bin
 
 
 ZONES = {"Поле": "field", "Скамейка": "bench", "Магазин": "shop"}
 ZONE_LABELS = {value: key for key, value in ZONES.items()}
-STARS = {"Неизвестно": None, "1": 1, "2": 2, "3": 3, "4": 4}
-VARIANTS = {"Неизвестно": "unknown", "Normal": "normal", "Super": "super"}
-
 
 def _enable_windows_dpi_awareness() -> None:
     if sys.platform != "win32":
@@ -73,8 +71,6 @@ class AnnotatorApp:
         self._updating_list = False
         self.zone_var = tk.StringVar(value="Поле")
         self.unit_var = tk.StringVar(value=next(iter(UNITS.values())))
-        self.stars_var = tk.StringVar(value="Неизвестно")
-        self.variant_var = tk.StringVar(value="Неизвестно")
         self.status_var = tk.StringVar(value="Выберите папку с записями или изображениями")
         self.position_var = tk.StringVar(value="Изображение 0 из 0 · размечено 0")
         self._build_ui()
@@ -122,29 +118,20 @@ class AnnotatorApp:
         panel.grid(row=0, column=1, sticky="nsew")
         panel.grid_propagate(False)
         panel.columnconfigure(0, weight=1)
-        ttk.Label(panel, text="Новый / выбранный объект", font=("Segoe UI", 12, "bold")).grid(
-            row=0, column=0, sticky="w", pady=(4, 10))
-        ttk.Label(panel, text="Тип объекта").grid(row=1, column=0, sticky="w")
-        self.zone_box = ttk.Combobox(panel, state="readonly", values=list(ZONES), textvariable=self.zone_var)
-        self.zone_box.grid(row=2, column=0, sticky="ew", pady=(2, 8))
-        self.zone_box.bind("<<ComboboxSelected>>", self._zone_changed)
-        ttk.Label(panel, text="Персонаж").grid(row=3, column=0, sticky="w")
+        ttk.Label(panel, text="Тип объекта").grid(row=0, column=0, sticky="w")
+        self.zone_box = ttk.Combobox(panel, state="readonly", values=list(ZONES),
+                                     textvariable=self.zone_var)
+        self.zone_box.grid(row=1, column=0, sticky="ew", pady=(2, 8))
+        ttk.Label(panel, text="Персонаж").grid(row=2, column=0, sticky="w")
         ttk.Combobox(panel, state="readonly", values=list(UNITS.values()),
-                     textvariable=self.unit_var).grid(row=4, column=0, sticky="ew", pady=(2, 8))
-        self.stars_label = ttk.Label(panel, text="Звёздность")
-        self.stars_label.grid(row=5, column=0, sticky="w")
-        self.stars_box = ttk.Combobox(panel, state="readonly", values=list(STARS), textvariable=self.stars_var)
-        self.stars_box.grid(row=6, column=0, sticky="ew", pady=(2, 8))
-        ttk.Label(panel, text="Вариант персонажа").grid(row=7, column=0, sticky="w")
-        ttk.Combobox(panel, state="readonly", values=list(VARIANTS),
-                     textvariable=self.variant_var).grid(row=8, column=0, sticky="ew", pady=(2, 8))
+                     textvariable=self.unit_var).grid(row=3, column=0, sticky="ew", pady=(2, 8))
         ttk.Button(panel, text="Сохранить объект", command=self._save_object).grid(
-            row=9, column=0, sticky="ew", pady=(4, 10))
-        ttk.Label(panel, text="Объекты текущего кадра", font=("Segoe UI", 10, "bold")).grid(
-            row=10, column=0, sticky="w")
+            row=4, column=0, sticky="ew", pady=(4, 10))
+        ttk.Label(panel, text="Размеченные объекты", font=("Segoe UI", 10, "bold")).grid(
+            row=5, column=0, sticky="w")
         list_frame = ttk.Frame(panel)
-        list_frame.grid(row=11, column=0, sticky="nsew", pady=(4, 6))
-        panel.rowconfigure(11, weight=1)
+        list_frame.grid(row=6, column=0, sticky="nsew", pady=(4, 6))
+        panel.rowconfigure(6, weight=1)
         self.object_list = tk.Listbox(list_frame, height=10, exportselection=False,
                                       selectbackground="#147d92", activestyle="none")
         scrollbar = ttk.Scrollbar(list_frame, orient="vertical", command=self.object_list.yview)
@@ -153,14 +140,14 @@ class AnnotatorApp:
         scrollbar.pack(side="right", fill="y")
         self.object_list.bind("<<ListboxSelect>>", self._on_list_select)
         ttk.Button(panel, text="Удалить выбранный объект", command=self._delete_object).grid(
-            row=12, column=0, sticky="ew", pady=(2, 4))
+            row=7, column=0, sticky="ew", pady=(2, 4))
 
         navigation = ttk.Frame(self.root, padding=(8, 2, 8, 8))
         navigation.pack(fill="x")
         ttk.Button(navigation, text="Назад", command=lambda: self._navigate(-1)).pack(side="left")
         ttk.Button(navigation, text="Далее", command=lambda: self._navigate(1)).pack(side="left", padx=5)
         ttk.Button(navigation, text="Готово — кадр размечен", command=self._complete_frame).pack(side="left", padx=5)
-        ttk.Button(navigation, text="Пропустить кадр", command=self._skip_frame).pack(side="left", padx=5)
+        ttk.Button(navigation, text="Удалить кадр", command=self._delete_frame).pack(side="left", padx=5)
         ttk.Label(navigation, textvariable=self.position_var).pack(side="left", padx=12)
         ttk.Button(navigation, text="Открыть папку", command=self._show_folder).pack(side="right")
         ttk.Button(navigation, text="Экспорт YOLO", command=self._export).pack(side="right", padx=6)
@@ -261,6 +248,7 @@ class AnnotatorApp:
         record = self.current
         if not record:
             self.canvas.delete("all")
+            self._refresh_list()
             self._refresh_position()
             return
         try:
@@ -324,8 +312,7 @@ class AnnotatorApp:
     def _annotation_label(self, annotation):
         name = UNITS.get(annotation.get("unit"), annotation.get("unit", "?"))
         zone = ZONE_LABELS.get(annotation.get("zone"), annotation.get("zone", "?"))
-        stars = "" if zone == "Магазин" else f" · {annotation.get('stars') or 'Неизвестно'}★"
-        return f"{name} · {zone}{stars}"
+        return f"{name} · {zone}"
 
     def _canvas_image_point(self, event, *, clamp=True):
         x, y = self.canvas.canvasx(event.x), self.canvas.canvasy(event.y)
@@ -481,8 +468,7 @@ class AnnotatorApp:
             if annotation:
                 update_annotation(self.current, annotation["annotation_id"], **values)
             else:
-                annotation = new_annotation(values["unit"], values["zone"], values["stars"],
-                                           bbox, values["variant"])
+                annotation = new_annotation(values["unit"], values["zone"], bbox)
                 add_annotation(self.current, annotation)
             self.current.pop("draft_bbox", None)
             self.current.pop("draft_annotation_id", None)
@@ -506,10 +492,7 @@ class AnnotatorApp:
 
     def _form_values(self):
         unit = next((key for key, name in UNITS.items() if name == self.unit_var.get()), None)
-        zone = ZONES[self.zone_var.get()]
-        return {"unit": unit, "zone": zone,
-                "stars": None if zone == "shop" else STARS[self.stars_var.get()],
-                "variant": VARIANTS[self.variant_var.get()], "source": "manual"}
+        return {"unit": unit, "zone": ZONES[self.zone_var.get()]}
 
     def _refresh_list(self):
         self._updating_list = True
@@ -525,11 +508,6 @@ class AnnotatorApp:
         self.selected_annotation_id = annotation["annotation_id"]
         self.zone_var.set(next(label for label, code in ZONES.items() if code == annotation["zone"]))
         self.unit_var.set(UNITS.get(annotation["unit"], next(iter(UNITS.values()))) )
-        self.stars_var.set("Неизвестно" if annotation.get("stars") is None
-                           else str(annotation.get("stars")))
-        self.variant_var.set(next(label for label, code in VARIANTS.items()
-                                  if code == annotation.get("variant", "unknown")))
-        self._zone_changed()
         self._refresh_list()
 
     def _on_list_select(self, _event=None):
@@ -539,11 +517,6 @@ class AnnotatorApp:
         if selected:
             self._select_annotation(self.current["annotations"][selected[0]])
             self._draw()
-
-    def _zone_changed(self, _event=None):
-        visible = ZONES.get(self.zone_var.get()) != "shop"
-        (self.stars_label.grid if visible else self.stars_label.grid_remove)()
-        (self.stars_box.grid if visible else self.stars_box.grid_remove)()
 
     def _delete_object(self):
         if not self.current or not self.selected_annotation_id:
@@ -584,15 +557,31 @@ class AnnotatorApp:
         self._refresh_position()
         self.status_var.set("Кадр отмечен как полностью размеченный")
 
-    def _skip_frame(self):
-        if not self.current:
+    def _delete_frame(self):
+        record = self.current
+        if not record or not messagebox.askyesno(
+                "Удалить кадр", "Переместить исходное изображение в корзину Windows и удалить его разметку?"):
             return
-        if self.current.get("draft_bbox") and not messagebox.askyesno(
-                "Незавершённая рамка", "Черновик сохранён. Пропустить этот кадр?"):
+        source_path = Path(record["source_path"])
+        try:
+            move_to_recycle_bin(source_path)
+        except (OSError, ValueError) as error:
+            messagebox.showerror("Не удалось удалить кадр", str(error))
             return
-        self.current["status"] = "skipped"
+
+        if self.source_image:
+            self.source_image.close()
+        del self.records[self.current_index]
+        self.current_index = min(self.current_index, max(0, len(self.records) - 1))
+        self.selected_annotation_id = None
+        self.drag_annotation = self.drag_mode = None
+        self.drag = DragSelection()
+        self.source_image = None
         self._save_state()
-        self._navigate(1, confirm_draft=False)
+        self._show_current()
+        self._refresh_list()
+        self._refresh_position()
+        self.status_var.set("Кадр перемещён в корзину Windows")
 
     def _refresh_position(self):
         complete = sum(row.get("status") == "complete" for row in self.records)

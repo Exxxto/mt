@@ -55,10 +55,9 @@ def make_image_record(path: str | Path, width: int, height: int,
             "negative_confirmed": False, "annotations": []}
 
 
-def new_annotation(unit: str, zone: str, stars: int | None,
-                   bbox: Iterable[float], variant: str = "unknown") -> dict:
+def new_annotation(unit: str, zone: str, bbox: Iterable[float]) -> dict:
     return {"annotation_id": str(uuid.uuid4()), "unit": unit, "zone": zone,
-            "stars": stars, "variant": variant, "bbox": list(bbox), "source": "manual"}
+            "bbox": list(bbox)}
 
 
 def add_annotation(record: dict, annotation: dict) -> dict:
@@ -73,7 +72,7 @@ def add_annotation(record: dict, annotation: dict) -> dict:
 
 
 def update_annotation(record: dict, annotation_id: str, **changes) -> dict:
-    allowed = {"unit", "zone", "stars", "variant", "bbox", "source"}
+    allowed = {"unit", "zone", "bbox"}
     if changes.keys() - allowed:
         raise ValueError("Only annotation fields may be changed")
     annotation = next((row for row in record.get("annotations", [])
@@ -177,7 +176,7 @@ def validate_annotations(records: list[dict], *, check_images: bool = False) -> 
                 errors.append(f"{image_id}: invalid zone")
             if annotation.get("stars") not in {None, 1, 2, 3, 4}:
                 errors.append(f"{image_id}: invalid star count")
-            if annotation.get("variant") not in {"normal", "super", "unknown"}:
+            if annotation.get("variant", "unknown") not in {"normal", "super", "unknown"}:
                 errors.append(f"{image_id}: invalid variant")
     return errors
 

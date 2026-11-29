@@ -11,6 +11,7 @@ from tools.annotator.data import (
     image_to_canvas,
     load_annotations,
     make_image_record,
+    new_annotation,
     normalize_bbox,
     save_annotations,
     select_diverse_frames,
@@ -51,6 +52,26 @@ class AnnotatorDataTests(unittest.TestCase):
             save_annotations(target, [record])
             self.assertEqual(load_annotations(target), [record])
             self.assertEqual(json.loads(target.read_text(encoding="utf-8"))["schema_version"], 1)
+
+    def test_new_annotation_stores_only_identity_class_zone_and_bbox(self):
+        annotation = new_annotation("barbarian", "field", [10, 20, 30, 50])
+        self.assertEqual(set(annotation), {"annotation_id", "unit", "zone", "bbox"})
+
+    def test_legacy_json_with_stars_and_variant_round_trips_unchanged(self):
+        legacy = make_image_record("frame.png", 100, 100, "s", "m", 1)
+        legacy["annotations"] = [{
+            "annotation_id": "old", "unit": "barbarian", "zone": "field",
+            "stars": 3, "variant": "super", "bbox": [10, 20, 30, 50], "source": "manual",
+        }]
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / "annotations.json"
+            save_annotations(path, [legacy])
+            loaded = load_annotations(path)
+            update_annotation(loaded[0], "old", bbox=[11, 21, 31, 51])
+            self.assertEqual(loaded[0]["annotations"][0]["stars"], 3)
+            self.assertEqual(loaded[0]["annotations"][0]["variant"], "super")
+            save_annotations(path, loaded)
+            self.assertEqual(load_annotations(path), loaded)
 
     def test_validation_rejects_bad_boxes_duplicates_and_missing_match(self):
         record = make_image_record("frame.png", 100, 100, "session", None, 1)
@@ -98,9 +119,8 @@ class AnnotatorDataTests(unittest.TestCase):
                       "stars": 1, "variant": "normal", "bbox": [1, 1, 10, 10], "source": "manual"}
         add_annotation(record, annotation)
         self.assertEqual(record["status"], "in_progress")
-        updated = update_annotation(record, "a", bbox=[2, 3, 12, 14], stars=2)
+        updated = update_annotation(record, "a", bbox=[2, 3, 12, 14])
         self.assertEqual(updated["bbox"], [2, 3, 12, 14])
-        self.assertEqual(updated["stars"], 2)
         self.assertTrue(delete_annotation(record, "a"))
         self.assertEqual(record["annotations"], [])
         self.assertEqual(record["status"], "in_progress")
