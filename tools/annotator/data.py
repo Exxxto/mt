@@ -265,6 +265,23 @@ def select_diverse_frames(frames: list[dict], limit: int = 100, *, seed: int = 0
     return result
 
 
+def filtered_record_indices(records: list[dict], mode: str) -> list[int]:
+    if mode == "Размеченные":
+        return [index for index, row in enumerate(records) if row.get("status") == "complete"]
+    if mode == "Все":
+        return list(range(len(records)))
+    return [index for index, row in enumerate(records) if row.get("status") != "complete"]
+
+
+def annotation_counts(records: list[dict], zone: str) -> dict[str, int]:
+    counts = dict.fromkeys(UNITS, 0)
+    for record in records:
+        for annotation in record.get("annotations", []):
+            if annotation.get("zone") == zone and annotation.get("unit") in counts:
+                counts[annotation["unit"]] += 1
+    return counts
+
+
 def default_workspace() -> Path:
     base = Path(os.environ.get("LOCALAPPDATA", Path.home() / "AppData" / "Local"))
     return base / "MergeTacticsAnnotator"

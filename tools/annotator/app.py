@@ -13,10 +13,10 @@ from tkinter import filedialog, messagebox, simpledialog, ttk
 
 from PIL import Image, ImageTk, UnidentifiedImageError
 
-from .data import (CATALOG, UNITS, add_annotation, canvas_to_image, default_workspace,
-                   delete_annotation, discover_frames, image_to_canvas, load_annotations,
-                   make_image_record, new_annotation, normalize_bbox, save_annotations,
-                   select_diverse_frames, update_annotation)
+from .data import (CATALOG, UNITS, add_annotation, annotation_counts, canvas_to_image,
+                   default_workspace, delete_annotation, discover_frames, filtered_record_indices,
+                   image_to_canvas, load_annotations, make_image_record, new_annotation,
+                   normalize_bbox, save_annotations, update_annotation)
 from .export import export_dataset
 from .interaction import DragSelection
 from .recycle import move_to_recycle_bin
@@ -69,10 +69,12 @@ class AnnotatorApp:
         self.drag_original = None
         self.selected_annotation_id = None
         self._updating_list = False
+        self.filter_var = tk.StringVar(value="Не размеченные")
         self.zone_var = tk.StringVar(value="Поле")
         self.unit_var = tk.StringVar(value=next(iter(UNITS.values())))
         self.status_var = tk.StringVar(value="Выберите папку с записями или изображениями")
-        self.position_var = tk.StringVar(value="Изображение 0 из 0 · размечено 0")
+        self.position_var = tk.StringVar(value="Кадр 0 из 0 · всего 0 · завершено 0 · осталось 0")
+        self.statistics_window = None
         self._build_ui()
         self.root.protocol("WM_DELETE_WINDOW", self._close)
         self.canvas.bind("<Configure>", self._on_canvas_resize)
@@ -87,7 +89,13 @@ class AnnotatorApp:
 
     @property
     def current(self):
-        return self.records[self.current_index] if self.records else None
+        if not self.records or self.current_index not in self._visible_indices():
+            return None
+        return self.records[self.current_index]
+
+
+    def _visible_indices(self):
+        return filtered_record_indices(self.records, self.filter_var.get())
 
     def _build_ui(self):
         toolbar = ttk.Frame(self.root, padding=(8, 6))
@@ -95,6 +103,12 @@ class AnnotatorApp:
         ttk.Button(toolbar, text="Открыть папку", command=self._open_folder).pack(side="left")
         ttk.Button(toolbar, text="Добавить изображения", command=self._open_folder).pack(side="left", padx=6)
         ttk.Button(toolbar, text="Исходный масштаб", command=self._reset_zoom).pack(side="left")
+        ttk.Button(toolbar, text="Статистика", command=self._open_statistics).pack(side="left", padx=6)
+        self.filter_box = ttk.Combobox(toolbar, state="readonly", width=18,
+                                       values=("Не размеченные", "Размеченные", "Все"),
+                                       textvariable=self.filter_var)
+        self.filter_box.pack(side="left", padx=6)
+        self.filter_box.bind("<<ComboboxSelected>>", lambda _event: self._filter_changed())
         ttk.Label(toolbar, textvariable=self.status_var).pack(side="left", padx=12)
 
         content = ttk.Frame(self.root, padding=(8, 0, 8, 8))
@@ -162,7 +176,7 @@ class AnnotatorApp:
         if not frames:
             return
         self.current_folder = default_root
-        self._merge_frames(select_diverse_frames(frames, 100, seed=42))
+        self._merge_frames(frames)
         self._refresh_position()
 
     def _load_saved_selection(self):
@@ -176,8 +190,11 @@ class AnnotatorApp:
         if image_id:
             self.current_index = next((index for index, row in enumerate(self.records)
                                        if row.get("image_id") == image_id), self.current_index)
+        visible = self._visible_indices()
+        if visible and self.current_index not in visible:
+            self.current_index = visible[0]
         if self.records:
-            if self.current_folder is None:
+            if self.current_folder is None and self.current:
                 self.current_folder = Path(self.current["source_path"]).parent
             self._show_current()
 
@@ -227,8 +244,6 @@ class AnnotatorApp:
             messagebox.showinfo("Изображения не найдены", "В этой папке нет подходящих изображений.")
             return
         self.current_folder = folder if folder.is_dir() else folder.parent
-        if len(self.records) == 0:
-            frames = select_diverse_frames(frames, 100, seed=42)
         added = self._merge_frames(frames)
         if added:
             self.current_index = max(0, len(self.records) - added)
@@ -245,9 +260,15 @@ class AnnotatorApp:
         os.replace(temporary, self.settings_path)
 
     def _show_current(self):
+        if self.source_image:
+            self.source_image.close()
+            self.source_image = None
         record = self.current
         if not record:
             self.canvas.delete("all")
+            if not self._visible_indices():
+                self.canvas.create_text(12, 12, anchor="nw", fill="#f2f2f2",
+                                        text="Нет кадров для выбранного фильтра")
             self._refresh_list()
             self._refresh_position()
             return
@@ -269,7 +290,8 @@ class AnnotatorApp:
             self._draw()
 
     def _draw(self):
-        if self.source_image is None or not self.canvas.winfo_exists():
+        record = self.current
+        if record is None or self.source_image is None or not self.canvas.winfo_exists():
             return
         view_width = max(1, self.canvas.winfo_width())
         view_height = max(1, self.canvas.winfo_height())
@@ -284,11 +306,11 @@ class AnnotatorApp:
         self.canvas.delete("all")
         self.canvas.configure(scrollregion=(0, 0, max(view_width, draw_width), max(view_height, draw_height)))
         self.canvas_item = self.canvas.create_image(self.origin_x, self.origin_y, image=self.photo, anchor="nw")
-        for annotation in self.current.get("annotations", []):
+        for annotation in record.get("annotations", []):
             selected = annotation.get("annotation_id") == self.selected_annotation_id
             self._draw_box(annotation["bbox"], self._annotation_label(annotation),
                            "#28f0d0" if selected else "#ffcc38", selected=selected)
-        draft = self.current.get("draft_bbox")
+        draft = record.get("draft_bbox")
         if draft:
             self._draw_box(draft, "Новый объект", "#28f0ff", selected=True, dashed=True)
 
@@ -451,9 +473,14 @@ class AnnotatorApp:
         self._draw()
 
     def _mark_in_progress(self):
-        if self.current:
-            self.current["status"] = "in_progress"
-            self.current["negative_confirmed"] = False
+        if self.records and 0 <= self.current_index < len(self.records):
+            record = self.records[self.current_index]
+            record["status"] = "in_progress"
+            record["negative_confirmed"] = False
+            if self.filter_var.get() == "Размеченные":
+                self.filter_var.set("Не размеченные")
+                self._filter_changed()
+            self._refresh_position()
 
     def _save_object(self):
         if not self.current:
@@ -478,6 +505,7 @@ class AnnotatorApp:
             self._save_state()
             self._refresh_list()
             self._draw()
+            self._refresh_statistics()
             return
         annotation = next((row for row in self.current.get("annotations", [])
                            if row.get("annotation_id") == self.selected_annotation_id), None)
@@ -489,6 +517,7 @@ class AnnotatorApp:
         self._save_state()
         self._refresh_list()
         self._draw()
+        self._refresh_statistics()
 
     def _form_values(self):
         unit = next((key for key, name in UNITS.items() if name == self.unit_var.get()), None)
@@ -530,15 +559,18 @@ class AnnotatorApp:
         self._save_state()
         self._refresh_list()
         self._draw()
+        self._refresh_statistics()
 
     def _navigate(self, delta, *, confirm_draft=True):
-        if not self.records:
+        visible = self._visible_indices()
+        if not visible:
             return
-        if confirm_draft and self.current.get("draft_bbox") and not messagebox.askyesno(
+        if confirm_draft and self.current and self.current.get("draft_bbox") and not messagebox.askyesno(
                 "Незавершённая рамка", "Рамка сохранена как черновик. Перейти к другому изображению?"):
             return
         self._save_state()
-        self.current_index = (self.current_index + delta) % len(self.records)
+        position = visible.index(self.current_index) if self.current_index in visible else 0
+        self.current_index = visible[(position + delta) % len(visible)]
         self._show_current()
         self._save_state()
 
@@ -553,6 +585,13 @@ class AnnotatorApp:
                 return
             self.current["negative_confirmed"] = True
         self.current["status"] = "complete"
+        self._save_state()
+        current_index = self.current_index
+        self.filter_var.set("Не размеченные")
+        remaining = self._visible_indices()
+        next_indices = [index for index in remaining if index > current_index]
+        self.current_index = (next_indices or remaining or [current_index])[0]
+        self._show_current()
         self._save_state()
         self._refresh_position()
         self.status_var.set("Кадр отмечен как полностью размеченный")
@@ -572,7 +611,9 @@ class AnnotatorApp:
         if self.source_image:
             self.source_image.close()
         del self.records[self.current_index]
-        self.current_index = min(self.current_index, max(0, len(self.records) - 1))
+        visible = self._visible_indices()
+        next_visible = [index for index in visible if index >= self.current_index]
+        self.current_index = (next_visible or visible or [0])[0]
         self.selected_annotation_id = None
         self.drag_annotation = self.drag_mode = None
         self.drag = DragSelection()
@@ -581,12 +622,63 @@ class AnnotatorApp:
         self._show_current()
         self._refresh_list()
         self._refresh_position()
+        self._refresh_statistics()
         self.status_var.set("Кадр перемещён в корзину Windows")
 
     def _refresh_position(self):
         complete = sum(row.get("status") == "complete" for row in self.records)
-        current = self.current_index + 1 if self.records else 0
-        self.position_var.set(f"Изображение {current} из {len(self.records)} · размечено {complete}")
+        visible = self._visible_indices()
+        current = visible.index(self.current_index) + 1 if self.current_index in visible else 0
+        self.position_var.set(
+            f"Кадр {current} из {len(visible)} · всего {len(self.records)} · "
+            f"завершено {complete} · осталось {len(self.records) - complete}")
+
+    def _filter_changed(self):
+        visible = self._visible_indices()
+        if self.current_index not in visible:
+            self.current_index = visible[0] if visible else 0
+        self._show_current()
+        self._save_state()
+
+    def _open_statistics(self):
+        if self.statistics_window and self.statistics_window.winfo_exists():
+            self.statistics_window.lift()
+            self._refresh_statistics()
+            return
+        self.statistics_window = tk.Toplevel(self.root)
+        self.statistics_window.title("Статистика разметки")
+        self.statistics_window.geometry("430x650")
+        self.stats_zone_var = tk.StringVar(value="Поле")
+        selectors = ttk.Frame(self.statistics_window, padding=10)
+        selectors.pack(fill="x")
+        for label in ZONES:
+            ttk.Radiobutton(selectors, text=label, value=label, variable=self.stats_zone_var,
+                            command=self._refresh_statistics).pack(side="left", padx=(0, 12))
+        table_frame = ttk.Frame(self.statistics_window)
+        table_frame.pack(fill="both", expand=True, padx=10, pady=(0, 10))
+        self.statistics_tree = ttk.Treeview(table_frame, columns=("unit", "count"),
+                                            show="headings", height=len(UNITS))
+        self.statistics_tree.heading("unit", text="Имя персонажа")
+        self.statistics_tree.heading("count", text="Количество сохранённых выделений")
+        self.statistics_tree.column("unit", width=150, anchor="w")
+        self.statistics_tree.column("count", width=245, anchor="center")
+        self.statistics_tree.tag_configure("zero", foreground="red")
+        scrollbar = ttk.Scrollbar(table_frame, orient="vertical", command=self.statistics_tree.yview)
+        self.statistics_tree.configure(yscrollcommand=scrollbar.set)
+        self.statistics_tree.pack(side="left", fill="both", expand=True)
+        scrollbar.pack(side="right", fill="y")
+        self._refresh_statistics()
+
+    def _refresh_statistics(self):
+        tree = getattr(self, "statistics_tree", None)
+        if not tree or not tree.winfo_exists():
+            return
+        for item in tree.get_children():
+            tree.delete(item)
+        zone = ZONES[self.stats_zone_var.get()]
+        for unit, count in annotation_counts(self.records, zone).items():
+            tree.insert("", "end", iid=unit, values=(UNITS[unit], count),
+                        tags=("zero",) if count == 0 else ())
 
     def _show_folder(self):
         folder = self.current_folder

@@ -6,6 +6,7 @@ from pathlib import Path
 from tools.annotator.data import (
     canvas_to_image,
     add_annotation,
+    annotation_counts,
     delete_annotation,
     discover_frames,
     image_to_canvas,
@@ -15,6 +16,8 @@ from tools.annotator.data import (
     normalize_bbox,
     save_annotations,
     select_diverse_frames,
+    filtered_record_indices,
+    UNITS,
     update_annotation,
     validate_annotations,
 )
@@ -44,6 +47,7 @@ class AnnotatorDataTests(unittest.TestCase):
             image_path = Path(directory) / "frame.png"
             image_path.write_bytes(b"image fixture")
             record = make_image_record(image_path, 900, 1600, "session-1", "match-1", 7)
+            record["status"] = "complete"
             record["annotations"].append({
                 "annotation_id": "annotation-1", "unit": "barbarian", "zone": "field",
                 "stars": 2, "variant": "unknown", "bbox": [10, 20, 100, 140], "source": "manual",
@@ -149,6 +153,27 @@ class AnnotatorDataTests(unittest.TestCase):
         selected = select_diverse_frames(frames, 6, seed=1)
         self.assertEqual(len({row["match_id"] for row in selected[:3]}), 3)
         self.assertEqual(len(selected), 6)
+
+    def test_status_filter_treats_partial_frames_as_unmarked(self):
+        records = [{"status": status} for status in ("new", "in_progress", "complete", "skipped")]
+        self.assertEqual(filtered_record_indices(records, "Не размеченные"), [0, 1, 3])
+        self.assertEqual(filtered_record_indices(records, "Размеченные"), [2])
+        self.assertEqual(filtered_record_indices(records, "Все"), [0, 1, 2, 3])
+
+    def test_annotation_counts_include_saved_partial_boxes_and_all_catalog_units(self):
+        records = [
+            {"status": "in_progress", "annotations": [
+                {"unit": "barbarian", "zone": "field"},
+                {"unit": "barbarian", "zone": "field"},
+                {"unit": "archer", "zone": "shop"}], "draft_bbox": [1, 2, 3, 4]},
+            {"status": "complete", "annotations": [
+                {"unit": "barbarian", "zone": "field"},
+                {"unit": "archer", "zone": "bench"}]},
+        ]
+        counts = annotation_counts(records, "field")
+        self.assertEqual(set(counts), set(UNITS))
+        self.assertEqual(counts["barbarian"], 3)
+        self.assertEqual(counts["archer"], 0)
 
 
 if __name__ == "__main__":
