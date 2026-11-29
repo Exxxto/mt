@@ -45,6 +45,10 @@ class ActionResult:
     reason: str = ""
     duration_ms: int = 0
     rechecks: int = 0
+    expected_cost: int | None = None
+    cost_source: str | None = None
+    elixir_delta: int | None = None
+    additional_evidence: list[str] = field(default_factory=list)
 
     def as_dict(self):
         result = asdict(self)
@@ -57,10 +61,11 @@ class ActionVerifier:
 
     @staticmethod
     def verify_purchase(*, action_id, adb_status, frame_before, frame_after,
-                        before, after, cost, started_at=None, rechecks=0,
+                        before, after, cost, cost_source=None, started_at=None, rechecks=0,
                         allow_unit_count=True):
         started_at = time.monotonic() if started_at is None else started_at
         evidence = []
+        elixir_delta = None
         elapsed = max(0, round((time.monotonic() - started_at) * 1000))
         if before.phase != "deploy" or after.phase != "deploy":
             status, reason = ActionStatus.INTERRUPTED, "deploy phase changed or was not observed"
@@ -68,6 +73,7 @@ class ActionVerifier:
             status, reason = ActionStatus.UNKNOWN, "elixir is not visually recognized before and after"
         else:
             delta = before.elixir - after.elixir
+            elixir_delta = delta
             elixir_matches = delta == cost
             shop_known = before.shop_cards is not None and after.shop_cards is not None
             shop_changed = shop_known and before.shop_cards != after.shop_cards
@@ -87,6 +93,8 @@ class ActionVerifier:
             independent_change = shop_changed or slot_changed or units_increased
             if elixir_matches and independent_change:
                 status, reason = ActionStatus.CONFIRMED, "expected elixir spend and independent game-state change agree"
+            elif cost_source == "fallback_unit_costs" and delta > 0 and shop_changed and units_increased:
+                status, reason = ActionStatus.CONFIRMED, "fallback cost differed; elixir, shop, and unit count changed"
             elif adb_status != "succeeded":
                 status, reason = ActionStatus.UNKNOWN, f"ADB command {adb_status}; game effect is uncertain"
             elif (delta == 0 and shop_known and not shop_changed and slot_known
@@ -96,5 +104,9 @@ class ActionVerifier:
                 status, reason = ActionStatus.UNKNOWN, "observed elixir delta does not match purchase cost"
             else:
                 status, reason = ActionStatus.UNKNOWN, "purchase lacks an independent shop change"
-        return ActionResult(action_id, "purchase", status, adb_status, frame_before, frame_after,
-                            before, after, evidence, reason, elapsed, rechecks)
+        additional_evidence = [item for item in evidence if item != "elixir_delta_matches_cost"]
+        return ActionResult(
+            action_id, "purchase", status, adb_status, frame_before, frame_after,
+            before, after, evidence, reason, elapsed, rechecks, cost, cost_source,
+            elixir_delta, additional_evidence,
+        )

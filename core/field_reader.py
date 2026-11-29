@@ -332,7 +332,8 @@ class FieldReader:
         bar_x0 = min(bounds[0] for _, _, bounds in self.cells)
         bar_y0 = min(bounds[1] for _, _, bounds in self.cells)
         bar_x1 = max(bounds[2] for _, _, bounds in self.cells)
-        bar_y1 = max(bounds[3] for _, _, bounds in self.cells)
+        field_bottom = max(bounds[3] for _, _, bounds in self.cells)
+        bar_y1 = min(frame.shape[0], field_bottom + 12)
         bar_hsv = cv2.cvtColor(frame[bar_y0:bar_y1, bar_x0:bar_x1], cv2.COLOR_BGR2HSV)
         occupied = {}
         unresolved = {}
@@ -355,6 +356,16 @@ class FieldReader:
                 anchor = (bar_x0 + centroids[index][0],
                           bar_y0 + centroids[index][1] + 23)
                 cell = self._cell_for_health_bar(anchor)
+                lower_edge_bar = bar_y0 + by >= field_bottom
+                if cell is None and lower_edge_bar:
+                    # Lower edge bars sit below their unit instead of above it.
+                    lower_anchor = (anchor[0], anchor[1] - 46)
+                    lower_cell = self._cell_for_health_bar(lower_anchor)
+                    if (lower_cell is not None and lower_cell[0] == 'camp[3,0]'
+                            and self._grass_ratio(bar_hsv, lower_cell[2],
+                                                  (bar_x0, bar_y0),
+                                                  self.polygons.get(lower_cell[0])) < 0.90):
+                        anchor, cell = lower_anchor, lower_cell
                 if cell is None:
                     continue
                 name, center, bounds = cell

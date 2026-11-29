@@ -9,6 +9,12 @@ import numpy as np
 from core.field_reader import FieldReader
 
 
+RECORDED_MUSKETEER_FRAME = (
+    Path(__file__).resolve().parents[1]
+    / "recordings/2026-11-29_17-20-30_session-2151f171d08e4364b7de4c02f64d580e/frames/000220.png"
+)
+
+
 class FieldReaderTests(unittest.TestCase):
     def setUp(self):
         self.temp = tempfile.TemporaryDirectory()
@@ -140,6 +146,15 @@ class FieldReaderTests(unittest.TestCase):
         self.assertEqual(cells['camp[0,2]'].ownership, 'own')
         self.assertEqual(result.occupied_count, 1)
         self.assertEqual(result.empty_count, 19)
+
+    @unittest.skipUnless(RECORDED_MUSKETEER_FRAME.is_file(), "requires the local source recording")
+    def test_bottom_left_recorded_musketeer_is_not_cut_off_at_field_roi_edge(self):
+        frame = cv2.imread(str(RECORDED_MUSKETEER_FRAME))
+        result = self.reader.read(frame, frame_id=220, phase='deploy')
+        cell = next(cell for cell in result.cells if cell.cell_id == 'camp[3,0]')
+        self.assertEqual(cell.occupancy, 'occupied')
+        self.assertIsNotNone(cell.health_bar_bounds)
+        self.assertEqual(result.occupied_count, 6)
 
     def test_one_wide_bar_is_not_counted_in_two_cells(self):
         frame = self.green_field()

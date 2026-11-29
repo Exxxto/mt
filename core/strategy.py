@@ -291,6 +291,7 @@ class DeployPlanner:
                     action_id=pending["action_id"], adb_status="succeeded",
                     frame_before=pending["frame_id"], frame_after=frame_id,
                     before=pending["before"], after=current, cost=pending["cost"],
+                    cost_source=pending.get("cost_source"),
                     allow_unit_count=not state.safe_mode,
                 )
                 state_observer = getattr(self, 'game_state_observer', None)
@@ -564,6 +565,7 @@ class DeployPlanner:
                     adb_status=getattr(adb_result, "status", "succeeded"),
                     frame_before=before_frame_id, frame_after=frame_id,
                     before=before_observation, after=after_observation, cost=choice.cost,
+                    cost_source=getattr(choice, "cost_source", None),
                     started_at=verification_started,
                     allow_unit_count=not state.safe_mode,
                 )
@@ -603,6 +605,7 @@ class DeployPlanner:
                             action_id=result.action_id, adb_status=result.adb_status,
                             frame_before=before_frame_id, frame_after=frame_id,
                             before=before_observation, after=after_observation, cost=choice.cost,
+                            cost_source=getattr(choice, "cost_source", None),
                             started_at=verification_started, rechecks=recheck + 1,
                               allow_unit_count=not state.safe_mode,
                         )
@@ -638,6 +641,7 @@ class DeployPlanner:
                             "action_id": result.action_id,
                             "name": choice.name,
                             "cost": choice.cost,
+                            "cost_source": getattr(choice, "cost_source", None),
                             "frame_id": before_frame_id,
                             "before": before_observation,
                             "choice": choice,
@@ -649,6 +653,7 @@ class DeployPlanner:
                             self.diagnostics.event("uncertain_transaction_saved", frame_id=frame_id,
                                                    action_id=result.action_id,
                                                    data={"name": choice.name, "cost": choice.cost,
+                                                         "cost_source": getattr(choice, "cost_source", None),
                                                          "observed_elixir": read,
                                                          "run_state_updated": False,
                                                          "same_action_retry_allowed": False})
@@ -705,6 +710,7 @@ class DeployPlanner:
                     adb_status="succeeded", frame_before=before_frame_id,
                     frame_after=frame_id, before=before_observation,
                     after=after_observation, cost=choice.cost,
+                    cost_source=getattr(choice, "cost_source", None),
                     started_at=verification_started, allow_unit_count=False,
                 )
                 state_observer.record_transaction(result, name=choice.name, cost=choice.cost)

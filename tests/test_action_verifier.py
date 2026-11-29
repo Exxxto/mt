@@ -53,6 +53,50 @@ class ActionVerifierTests(unittest.TestCase):
         )
         self.assertEqual(result.status, ActionStatus.UNKNOWN)
 
+
+    def test_fallback_price_mismatch_confirms_with_shop_and_unit_growth(self):
+        result = self.verifier.verify_purchase(
+            action_id="fallback", adb_status="succeeded", frame_before=1, frame_after=2,
+            before=Observation(phase="deploy", elixir=6,
+                               shop_cards=((0, "mini_pekka", 3),),
+                               selected_slot=(0, ("mini_pekka", 3)), own_units=2),
+            after=Observation(phase="deploy", elixir=1,
+                              shop_cards=((0, "goblin_cage", 4),),
+                              selected_slot=(0, ("goblin_cage", 4)), own_units=3),
+            cost=3, cost_source="fallback_unit_costs",
+        )
+
+        self.assertEqual(result.status, ActionStatus.CONFIRMED)
+        data = result.as_dict()
+        self.assertEqual(data["expected_cost"], 3)
+        self.assertEqual(data["cost_source"], "fallback_unit_costs")
+        self.assertEqual(data["elixir_delta"], 5)
+        self.assertEqual(data["additional_evidence"], [
+            "shop_assortment_changed", "selected_slot_changed", "own_unit_count_increased"
+        ])
+
+    def test_fallback_price_mismatch_without_unit_growth_stays_unknown(self):
+        result = self.verifier.verify_purchase(
+            action_id="fallback_shop_only", adb_status="succeeded", frame_before=1, frame_after=2,
+            before=Observation(phase="deploy", elixir=6, shop_cards=((0, "mini_pekka", 3),)),
+            after=Observation(phase="deploy", elixir=1, shop_cards=((0, "goblin_cage", 4),)),
+            cost=3, cost_source="fallback_unit_costs",
+        )
+
+        self.assertEqual(result.status, ActionStatus.UNKNOWN)
+
+    def test_recognized_price_mismatch_stays_unknown_with_unit_growth(self):
+        result = self.verifier.verify_purchase(
+            action_id="recognized_mismatch", adb_status="succeeded", frame_before=1, frame_after=2,
+            before=Observation(phase="deploy", elixir=6,
+                               shop_cards=((0, "mini_pekka", 3),), own_units=2),
+            after=Observation(phase="deploy", elixir=1,
+                              shop_cards=((0, "goblin_cage", 4),), own_units=3),
+            cost=3, cost_source="recognized_digit",
+        )
+
+        self.assertEqual(result.status, ActionStatus.UNKNOWN)
+
     def test_adb_failure_is_separate_from_game_confirmation(self):
         result = self.verifier.verify_purchase(
             action_id="a6", adb_status="timeout", frame_before=1, frame_after=2,

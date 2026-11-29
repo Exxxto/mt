@@ -20,9 +20,9 @@ SHOP_CENTERS = [(255, 1460), (405, 1460), (555, 1460)]
 # stops above the bottom of the badge so the card art underneath (which is just
 # as bright as the digit) does not leak extra glyphs into the reading.
 COST_BADGES = [
-    (1378, 1420, 192, 238),
-    (1378, 1420, 342, 388),
-    (1378, 1420, 492, 538),
+    (1370, 1420, 192, 238),
+    (1370, 1420, 342, 388),
+    (1370, 1420, 492, 538),
 ]
 
 # Elixir drop badge (bottom right)
