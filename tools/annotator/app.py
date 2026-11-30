@@ -5,7 +5,10 @@ from __future__ import annotations
 import ctypes
 import json
 import os
+import queue
+import subprocess
 import sys
+import threading
 from datetime import datetime
 from pathlib import Path
 import tkinter as tk
@@ -21,6 +24,8 @@ from .data import (CATALOG, FIELD_ONLY_UNITS, UNITS, add_annotation, annotation_
 from .export import export_dataset
 from .interaction import DragSelection
 from .recycle import move_to_recycle_bin
+from .yolo import (accept_proposal, box_from_crop, class_to_label,
+                   proposal_zone, remove_duplicates, update_proposal)
 
 
 ZONES = {"Поле": "field", "Скамейка": "bench", "Магазин": "shop"}
@@ -69,6 +74,16 @@ class AnnotatorApp:
         self.drag_start = None
         self.drag_original = None
         self.selected_annotation_id = None
+        self.proposals = {}
+        self.selected_proposal_id = None
+        self.drag_is_proposal = False
+        self.confidence_var = tk.DoubleVar(value=0.25)
+        self.auto_label_var = tk.BooleanVar(value=False)
+        self._worker = None
+        self._worker_requests = queue.Queue()
+        self._worker_events = queue.Queue()
+        self._worker_thread = None
+        self._worker_state = "unavailable"
         self._updating_list = False
         self.filter_var = tk.StringVar(value="Не размеченные")
         self.zone_var = tk.StringVar(value="Поле")
@@ -112,6 +127,12 @@ class AnnotatorApp:
         self.filter_box.pack(side="left", padx=6)
         self.filter_box.bind("<<ComboboxSelected>>", lambda _event: self._filter_changed())
         ttk.Label(toolbar, textvariable=self.status_var).pack(side="left", padx=12)
+        ttk.Button(toolbar, text="Авторазметка YOLO", command=self._run_yolo).pack(side="left", padx=4)
+        ttk.Checkbutton(toolbar, text="Авторазметка при открытии нового кадра",
+                        variable=self.auto_label_var).pack(side="left", padx=4)
+        ttk.Label(toolbar, text="Confidence").pack(side="left", padx=(8, 2))
+        ttk.Scale(toolbar, from_=0.10, to=0.90, variable=self.confidence_var,
+                  orient="horizontal", length=110).pack(side="left")
         ttk.Label(toolbar, textvariable=self.save_status_var, foreground="#237a35").pack(
             side="right", padx=8)
 
@@ -161,6 +182,14 @@ class AnnotatorApp:
         self.object_list.bind("<<ListboxSelect>>", self._on_list_select)
         ttk.Button(panel, text="Удалить выбранный объект", command=self._delete_object).grid(
             row=7, column=0, sticky="ew", pady=(2, 4))
+        self.proposal_count_var = tk.StringVar(value="Предложений YOLO: 0")
+        ttk.Label(panel, textvariable=self.proposal_count_var).grid(row=8, column=0, sticky="w", pady=(8, 2))
+        ttk.Button(panel, text="Принять предложение", command=self._accept_selected_proposal).grid(
+            row=9, column=0, sticky="ew", pady=2)
+        ttk.Button(panel, text="Принять все предложения", command=self._accept_all_proposals).grid(
+            row=10, column=0, sticky="ew", pady=2)
+        ttk.Button(panel, text="Удалить все предложения", command=self._delete_all_proposals).grid(
+            row=11, column=0, sticky="ew", pady=2)
 
         navigation = ttk.Frame(self.root, padding=(8, 2, 8, 8))
         navigation.pack(fill="x")
@@ -300,12 +329,16 @@ class AnnotatorApp:
             self.status_var.set(f"Не удалось открыть изображение: {error}")
             return
         self.selected_annotation_id = record.get("draft_annotation_id")
+        self.selected_proposal_id = None
         draft = record.get("draft_bbox")
         if draft is None:
             self.drag = DragSelection()
         self._refresh_list()
         self._refresh_position()
         self.root.after_idle(self._draw)
+        if (self.auto_label_var.get() and record.get("status") != "complete"
+                and not record.get("annotations")):
+            self.root.after_idle(self._run_yolo)
 
     def _on_canvas_resize(self, _event=None):
         if self.source_image:
@@ -332,6 +365,10 @@ class AnnotatorApp:
             selected = annotation.get("annotation_id") == self.selected_annotation_id
             self._draw_box(annotation["bbox"], self._annotation_label(annotation),
                            "#28f0d0" if selected else "#ffcc38", selected=selected)
+        for proposal in self.proposals.get(record["image_id"], []):
+            selected = proposal["proposal_id"] == self.selected_proposal_id
+            label = f"{UNITS.get(proposal['unit'], proposal['unit'])} · {proposal['confidence']:.0%}"
+            self._draw_box(proposal["bbox"], label, "#ff8c24", selected=selected, dashed=True)
         draft = record.get("draft_bbox")
         if draft:
             self._draw_box(draft, "Новый объект", "#28f0ff", selected=True, dashed=True)
@@ -367,6 +404,11 @@ class AnnotatorApp:
         return point
 
     def _annotation_at(self, x, y):
+        if self.current:
+            for proposal in reversed(self.proposals.get(self.current["image_id"], [])):
+                x1, y1, x2, y2 = proposal["bbox"]
+                if x1 <= x <= x2 and y1 <= y <= y2:
+                    return proposal
         for annotation in reversed(self.current.get("annotations", [])):
             x1, y1, x2, y2 = annotation["bbox"]
             if x1 <= x <= x2 and y1 <= y <= y2:
@@ -396,7 +438,11 @@ class AnnotatorApp:
         point = self._canvas_image_point(event)
         annotation = self._annotation_at(*point)
         if annotation:
-            self._select_annotation(annotation)
+            self.drag_is_proposal = "proposal_id" in annotation
+            if self.drag_is_proposal:
+                self._select_proposal(annotation)
+            else:
+                self._select_annotation(annotation)
             self.drag_annotation = annotation
             self.drag_start = point
             self.drag_original = list(annotation["bbox"])
@@ -449,11 +495,14 @@ class AnnotatorApp:
             return
         if self.drag_annotation:
             self.drag_annotation["bbox"] = [round(value, 2) for value in self.drag_annotation["bbox"]]
-            self._mark_in_progress()
-            self._save_state()
+            if not self.drag_is_proposal:
+                self._mark_in_progress()
+                self._save_state()
             self.drag_annotation = self.drag_mode = None
+            self.drag_is_proposal = False
             self._draw()
             self._refresh_list()
+            self._refresh_proposal_count()
             return
         if not self.drag.active:
             return
@@ -494,12 +543,12 @@ class AnnotatorApp:
         self.canvas.yview_moveto(0)
         self._draw()
 
-    def _mark_in_progress(self):
+    def _mark_in_progress(self, *, switch_filter=True):
         if self.records and 0 <= self.current_index < len(self.records):
             record = self.records[self.current_index]
             record["status"] = "in_progress"
             record["negative_confirmed"] = False
-            if self.filter_var.get() == "Размеченные":
+            if switch_filter and self.filter_var.get() == "Размеченные":
                 self.filter_var.set("Не размеченные")
                 self._filter_changed()
             self._refresh_position()
@@ -509,6 +558,13 @@ class AnnotatorApp:
             messagebox.showinfo("Нет изображения", "Сначала откройте папку с изображениями.")
             return
         bbox = self.current.get("draft_bbox")
+        if self.selected_proposal_id and not self.current.get("draft_bbox"):
+            proposal = self._selected_proposal()
+            if proposal:
+                update_proposal(proposal, **self._form_values())
+                self._draw()
+                self._refresh_list()
+                return
         if bbox:
             previous_id = self.current.get("draft_annotation_id") or self.selected_annotation_id
             annotation = next((row for row in self.current["annotations"]
@@ -554,12 +610,213 @@ class AnnotatorApp:
                 if annotation.get("annotation_id") == self.selected_annotation_id:
                     self.object_list.selection_set("end")
         self._updating_list = False
+        self._refresh_proposal_count()
+
+    def _refresh_proposal_count(self):
+        count = len(self.proposals.get(self.current["image_id"], [])) if self.current else 0
+        self.proposal_count_var.set(f"Предложений YOLO: {count}")
+
+    def _run_yolo(self):
+        record = self.current
+        if not record or record.get("status") == "complete" or self.source_image is None:
+            return
+        if record.get("annotations"):
+            return
+        model = Path(__file__).resolve().parents[2] / "artifacts" / "stage-7.4-yolo26n-20261130" / "weights" / "experiment_A" / "best.pt"
+        python = Path(__file__).resolve().parents[2] / ".venv-ml" / "Scripts" / "python.exe"
+        if not model.is_file() or not python.is_file():
+            self._worker_state = "unavailable"
+            self.status_var.set("YOLO недоступна: не найдены веса или .venv-ml; ручная разметка доступна")
+            return
+        if self._worker_state == "unavailable":
+            self._yolo_request = {"id": record["image_id"], "image": record["source_path"],
+                                  "confidence": round(self.confidence_var.get(), 2),
+                                  "annotations": list(record.get("annotations", []))}
+            self._worker_state = "loading"
+            self.status_var.set("Загрузка модели YOLO…")
+            self._worker_thread = threading.Thread(
+                target=self._yolo_worker_loop, args=(str(python), str(model)), daemon=True)
+            self._worker_thread.start()
+            self.root.after(100, self._poll_yolo_events)
+            return
+        if self._worker_state == "loading":
+            self._yolo_request = {"id": record["image_id"], "image": record["source_path"],
+                                  "confidence": round(self.confidence_var.get(), 2),
+                                  "annotations": list(record.get("annotations", []))}
+            self.status_var.set("Загрузка модели YOLO…")
+            return
+        if self._worker_state not in {"ready", "busy"}:
+            self.status_var.set("YOLO недоступна; ручная разметка доступна")
+            return
+        self.proposals[record["image_id"]] = []
+        self._worker_state = "busy"
+        self._worker_requests.put(self._yolo_request)
+        self.status_var.set("Распознавание кадра…")
+        self._refresh_proposal_count()
+        self._draw()
+
+    def _yolo_worker_loop(self, python, model):
+        worker = Path(__file__).with_name("yolo_worker.py")
+        try:
+            process = subprocess.Popen(
+                [python, str(worker), "--weights", model], cwd=str(Path(__file__).resolve().parents[2]),
+                stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
+                text=True, encoding="utf-8", bufsize=1,
+                creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
+            self._worker = process
+            if process.stdout is None or process.stdin is None:
+                raise RuntimeError("Could not open YOLO worker pipes")
+            stdout, stdin = process.stdout, process.stdin
+            ready_line = stdout.readline()
+            ready = json.loads(ready_line) if ready_line else {"ready": False, "error": "worker closed"}
+            self._worker_events.put(("ready", ready))
+            if not ready.get("ready"):
+                return
+            while True:
+                request = self._worker_requests.get()
+                if request is None:
+                    break
+                stdin.write(json.dumps(request) + "\n")
+                stdin.flush()
+                response = stdout.readline()
+                self._worker_events.put(("result", json.loads(response) if response else
+                                         {"id": request["id"], "error": "worker closed"}))
+            stdin.close()
+            process.wait(timeout=20)
+        except Exception as error:
+            self._worker_events.put(("error", str(error)))
+
+    def _poll_yolo_events(self):
+        try:
+            while True:
+                kind, data = self._worker_events.get_nowait()
+                if kind in {"error"} or (kind == "ready" and not data.get("ready")):
+                    self._worker_state = "unavailable"
+                    message = data if isinstance(data, str) else data.get("error", "ошибка запуска")
+                    self.status_var.set(f"YOLO недоступна: {message}; ручная разметка доступна")
+                elif kind == "ready":
+                    self._worker_state = "ready"
+                    device = data.get("device")
+                    self.status_var.set("Модель YOLO загружена" + (" · CPU fallback" if device == "cpu" else " · CUDA"))
+                    if getattr(self, "_yolo_request", None):
+                        self._run_yolo()
+                else:
+                    self._worker_state = "ready"
+                    if data.get("error"):
+                        self.status_var.set(f"Ошибка YOLO: {data['error']}; ручная разметка доступна")
+                        continue
+                    record = next((row for row in self.records if row["image_id"] == data["id"]), None)
+                    if record:
+                        proposals = []
+                        for item in data.get("boxes", []):
+                            unit, kind = class_to_label(item["class_id"])
+                            box = box_from_crop(item["bbox"], crop_y=data["crop_y"])
+                            proposals.append({"proposal_id": f"{data['id']}:{len(proposals)}",
+                                              "unit": unit, "zone": proposal_zone(item["class_id"], box),
+                                              "bbox": box, "confidence": item["confidence"]})
+                        self.proposals[data["id"]] = remove_duplicates(
+                            proposals, record.get("annotations", []))
+                        self.status_var.set(f"YOLO: {data.get('duration_seconds', 0):.1f} с · "
+                                            f"VRAM {data.get('vram_mib', 0):.0f} МиБ · "
+                                            f"предложений {len(self.proposals[data['id']])}")
+                    self._refresh_proposal_count()
+                    self._draw()
+        except queue.Empty:
+            pass
+        if self.root.winfo_exists() and self._worker_state in {"loading", "busy"}:
+            self.root.after(100, self._poll_yolo_events)
+
+    def _accept_selected_proposal(self):
+        record = self.current
+        proposal = self._selected_proposal()
+        if not proposal or not record:
+            return
+        annotations = record["annotations"][:]
+        status = record.get("status")
+        negative_confirmed = record.get("negative_confirmed")
+        accept_proposal(record, proposal)
+        self.proposals[record["image_id"]].remove(proposal)
+        self.selected_proposal_id = None
+        self._mark_in_progress(switch_filter=False)
+        if not self._save_state():
+            record["annotations"] = annotations
+            record["status"] = status
+            record["negative_confirmed"] = negative_confirmed
+            self.proposals[record["image_id"]].append(proposal)
+            return
+        if self.filter_var.get() == "Размеченные":
+            self.filter_var.set("Не размеченные")
+            self._filter_changed()
+        self._refresh_list()
+        self._draw()
+        self._refresh_statistics()
+
+    def _accept_all_proposals(self, *, mark_in_progress=True):
+        record = self.current
+        if not record:
+            return
+        proposals = self.proposals.get(record["image_id"], [])
+        if not proposals:
+            return
+        before = record["annotations"][:]
+        status = record.get("status")
+        negative_confirmed = record.get("negative_confirmed")
+        for proposal in proposals:
+            accept_proposal(record, proposal)
+        self.proposals[record["image_id"]] = []
+        self.selected_proposal_id = None
+        if mark_in_progress:
+            self._mark_in_progress(switch_filter=False)
+        if not self._save_state():
+            record["annotations"] = before
+            record["status"] = status
+            record["negative_confirmed"] = negative_confirmed
+            self.proposals[record["image_id"]] = proposals
+            return
+        if mark_in_progress and self.filter_var.get() == "Размеченные":
+            self.filter_var.set("Не размеченные")
+            self._filter_changed()
+        self._refresh_list()
+        self._draw()
+        self._refresh_statistics()
+
+    def _delete_all_proposals(self):
+        if not self.current:
+            return
+        self.proposals.pop(self.current["image_id"], None)
+        self.selected_proposal_id = None
+        self._refresh_proposal_count()
+        self._draw()
+
+    def _stop_yolo_worker(self):
+        worker_thread = getattr(self, "_worker_thread", None)
+        if worker_thread and worker_thread.is_alive():
+            self._worker_requests.put(None)
+            worker_thread.join(timeout=20)
+        worker = getattr(self, "_worker", None)
+        if worker and worker.poll() is None:
+            worker.terminate()
 
     def _select_annotation(self, annotation):
+        self.selected_proposal_id = None
         self.selected_annotation_id = annotation["annotation_id"]
         self.zone_var.set(next(label for label, code in ZONES.items() if code == annotation["zone"]))
         self._zone_changed()
         self.unit_var.set(UNITS.get(annotation["unit"], next(iter(UNITS.values()))) )
+        self._refresh_list()
+
+    def _selected_proposal(self):
+        if not self.current or not getattr(self, "selected_proposal_id", None):
+            return None
+        return next((item for item in getattr(self, "proposals", {}).get(self.current["image_id"], [])
+                     if item["proposal_id"] == self.selected_proposal_id), None)
+
+    def _select_proposal(self, proposal):
+        self.selected_proposal_id = proposal["proposal_id"]
+        self.selected_annotation_id = None
+        self.zone_var.set(next(label for label, code in ZONES.items() if code == proposal["zone"]))
+        self._zone_changed()
+        self.unit_var.set(UNITS.get(proposal["unit"], next(iter(UNITS.values()))))
         self._refresh_list()
 
     def _on_list_select(self, _event=None):
@@ -571,6 +828,14 @@ class AnnotatorApp:
             self._draw()
 
     def _delete_object(self):
+        proposal = self._selected_proposal()
+        if proposal:
+            self.proposals[self.current["image_id"]].remove(proposal)
+            self.selected_proposal_id = None
+            self._draw()
+            self._refresh_list()
+            self._refresh_proposal_count()
+            return
         if not self.current or not self.selected_annotation_id:
             return
         if not messagebox.askyesno("Удалить объект", "Удалить выбранную рамку?"):
@@ -603,6 +868,19 @@ class AnnotatorApp:
         if self.current.get("draft_bbox"):
             messagebox.showwarning("Черновик не сохранён", "Сначала сохраните объект или удалите черновую рамку.")
             return
+        proposals = getattr(self, "proposals", {}).get(self.current.get("image_id"), [])
+        if proposals:
+            choice = messagebox.askyesnocancel(
+                "Предложения YOLO", "Да — принять все предложения; Нет — удалить их; Отмена — продолжить редактирование.")
+            if choice is None:
+                return
+            if choice:
+                self._accept_all_proposals(mark_in_progress=False)
+                if self.proposals.get(self.current["image_id"]):
+                    return
+            else:
+                self.proposals.pop(self.current["image_id"], None)
+                self._refresh_proposal_count()
         if not self.current.get("annotations"):
             if not messagebox.askyesno("Пустой кадр", "Подтвердить, что в кадре нет целевых объектов?"):
                 return
@@ -750,6 +1028,7 @@ class AnnotatorApp:
         if not self._save_state() and not messagebox.askyesno(
                 "Ошибка сохранения", "Изменения не сохранены. Закрыть приложение всё равно?"):
             return
+        self._stop_yolo_worker()
         self.root.destroy()
 
 
