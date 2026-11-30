@@ -24,8 +24,9 @@ class ADBActionResult:
 
 
 class ADBController:
-    def __init__(self, adb_path, serial=None):
+    def __init__(self, adb_path, serial=None, hide_console=False):
         self.adb_path = adb_path
+        self.hide_console = hide_console
         self.screenshot_mode = os.environ.get("ADB_SCREENSHOT_MODE", "exec-out").strip().lower()
         if self.screenshot_mode not in {"exec-out", "pull"}:
             raise ValueError("ADB_SCREENSHOT_MODE must be 'exec-out' or 'pull'")
@@ -75,13 +76,18 @@ class ADBController:
             cmd += ["-s", self.serial]
         return cmd + list(args)
 
+    def _run_screenshot_command(self, command, **kwargs):
+        if self.hide_console and os.name == "nt":
+            kwargs["creationflags"] = subprocess.CREATE_NO_WINDOW
+        return subprocess.run(command, **kwargs)
+
     def screenshot(self, timeout=None):
         """Take a screenshot using ADB"""
         if self.screenshot_mode == "pull":
             return self._screenshot_pull(timeout=20 if timeout is None else timeout)
 
         try:
-            result = subprocess.run(
+            result = self._run_screenshot_command(
                 self._adb_cmd("exec-out", "screencap", "-p"),
                 stdout=subprocess.PIPE,
                 stderr=subprocess.PIPE,
@@ -138,7 +144,7 @@ class ADBController:
             try:
                 cleanup_timeout = deadline - time.monotonic()
                 if cleanup_timeout > 0:
-                    result = subprocess.run(
+                    result = self._run_screenshot_command(
                         self._adb_cmd("shell", "rm", "-f", remote_path),
                         stdout=subprocess.PIPE,
                         stderr=subprocess.PIPE,
@@ -149,9 +155,8 @@ class ADBController:
             except Exception as error:
                 logger.warning("Could not remove temporary ADB screenshot: %s", type(error).__name__)
 
-    @staticmethod
-    def _run_adb_checked(command, operation, timeout):
-        result = subprocess.run(
+    def _run_adb_checked(self, command, operation, timeout):
+        result = self._run_screenshot_command(
             command,
             stdout=subprocess.PIPE,
             stderr=subprocess.PIPE,

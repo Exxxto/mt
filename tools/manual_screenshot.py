@@ -82,7 +82,7 @@ class ManualScreenshotApp:
         self.screenshot_root = SCREENSHOT_ROOT
         self.screenshot_root.mkdir(parents=True, exist_ok=True)
         self.match_folder = create_match_folder(self.screenshot_root)
-        self.adb = ADBController(str(ADB_EXE), serial=ADB_SERIAL)
+        self.adb = ADBController(str(ADB_EXE), serial=ADB_SERIAL, hide_console=True)
         self.connected = False
 
         self.status = tk.StringVar()
@@ -108,11 +108,15 @@ class ManualScreenshotApp:
         tk.Button(actions, text="Открыть папку", command=self._open_folder).pack(side="right")
 
     def _refresh_connection(self):
+        command_options = {"capture_output": True, "text": True, "timeout": 3, "check": False}
+        if os.name == "nt":
+            command_options["creationflags"] = subprocess.CREATE_NO_WINDOW
         try:
-            result = subprocess.run(
-                [str(ADB_EXE), "-s", ADB_SERIAL, "get-state"],
-                capture_output=True, text=True, timeout=3, check=False,
-            )
+            command = [str(ADB_EXE), "-s", ADB_SERIAL, "get-state"]
+            result = subprocess.run(command, **command_options)
+            if result.returncode != 0 or result.stdout.strip() != "device":
+                subprocess.run([str(ADB_EXE), "connect", ADB_SERIAL], **command_options)
+                result = subprocess.run(command, **command_options)
             self.connected = result.returncode == 0 and result.stdout.strip() == "device"
         except (OSError, subprocess.SubprocessError):
             self.connected = False
