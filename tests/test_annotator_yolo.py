@@ -1,3 +1,6 @@
+import io
+import queue
+import threading
 import unittest
 from pathlib import Path
 from tempfile import TemporaryDirectory
@@ -113,6 +116,81 @@ class YoloProposalTests(unittest.TestCase):
         self.assertEqual(record["annotations"], [])
         self.assertEqual(record["status"], "in_progress")
         self.assertEqual(app.proposals[record["image_id"]], proposals)
+
+    def test_ready_worker_receives_the_current_frame_request(self):
+        app, first_record, _ = self._app_with_proposals(0)
+        second_record = make_image_record("second.png", 900, 1600)
+        app.records.append(second_record)
+        app.current_index = 1
+        app.source_image = object()
+        app._worker_state = "ready"
+        app.root = Mock()
+        app._worker_requests = queue.Queue()
+        app._yolo_request = {"id": first_record["image_id"], "image": first_record["source_path"],
+                             "confidence": 0.25, "annotations": []}
+        app.status_var = Mock()
+        app._refresh_proposal_count = Mock()
+        app._draw = Mock()
+        with patch("tools.annotator.app.Path.is_file", return_value=True):
+            app._run_yolo()
+        request = app._worker_requests.get_nowait()
+        self.assertEqual(request["id"], second_record["image_id"])
+        self.assertEqual(request["image"], second_record["source_path"])
+        self.assertEqual(request["confidence"], 0.15)
+        app.root.after.assert_called_once_with(100, app._poll_yolo_events)
+
+    def test_busy_worker_keeps_only_the_latest_pending_frame(self):
+        app, first_record, _ = self._app_with_proposals(0)
+        second_record = make_image_record("second.png", 900, 1600)
+        app.records.append(second_record)
+        app.current_index = 1
+        app.source_image = object()
+        app._worker_state = "busy"
+        app._worker_requests = queue.Queue()
+        app._worker_requests.put({"id": first_record["image_id"]})
+        app.root = Mock()
+        app.status_var = Mock()
+        app._refresh_proposal_count = Mock()
+        app._draw = Mock()
+        with patch("tools.annotator.app.Path.is_file", return_value=True):
+            app._run_yolo()
+        self.assertEqual(app._worker_requests.qsize(), 1)
+        self.assertEqual(app._worker_requests.get_nowait()["id"], second_record["image_id"])
+        app.root.after.assert_not_called()
+
+    def test_worker_thread_exits_when_worker_closes_stdout(self):
+        app = object.__new__(AnnotatorApp)
+        app._worker_requests = queue.Queue()
+        app._worker_requests.put({"id": "frame-1"})
+        app._worker_events = queue.Queue()
+        process = Mock()
+        process.stdin = io.StringIO()
+        process.stdout = io.StringIO("{\"ready\": true, \"device\": \"0\"}\n")
+        app._worker = None
+        thread = threading.Thread(target=app._yolo_worker_loop, args=("python", "weights"), daemon=True)
+        with patch("tools.annotator.app.subprocess.Popen", return_value=process):
+            thread.start()
+            thread.join(timeout=1)
+        self.assertFalse(thread.is_alive(), "worker thread remained blocked after EOF")
+        self.assertEqual(app._worker_events.get_nowait()[0], "ready")
+        result = app._worker_events.get_nowait()
+        self.assertEqual(result[0], "result")
+        self.assertIn("worker closed", result[1]["error"])
+
+    def test_yolo_worker_timeout_restores_manual_status(self):
+        app, _, _ = self._app_with_proposals(0)
+        app._worker_state = "busy"
+        app._worker_started_at = 0
+        app._worker = Mock()
+        app._worker.poll.return_value = None
+        app._worker_events = queue.Queue()
+        app._worker_requests = queue.Queue()
+        app.status_var = Mock()
+        app.root = Mock()
+        app._poll_yolo_events()
+        app._worker.terminate.assert_called_once()
+        self.assertEqual(app._worker_state, "unavailable")
+        self.assertIn("ручная разметка доступна", app.status_var.set.call_args.args[0])
 
     def test_yolo_skips_completed_frames(self):
         app, record, _ = self._app_with_proposals(0)

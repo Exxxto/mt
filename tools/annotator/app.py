@@ -9,6 +9,7 @@ import queue
 import subprocess
 import sys
 import threading
+import time
 from datetime import datetime
 from pathlib import Path
 import tkinter as tk
@@ -30,6 +31,8 @@ from .yolo import (accept_proposal, box_from_crop, class_to_label,
 
 ZONES = {"Поле": "field", "Скамейка": "bench", "Магазин": "shop"}
 ZONE_LABELS = {value: key for key, value in ZONES.items()}
+YOLO_CONFIDENCE = float(os.environ.get("MERGE_TACTICS_YOLO_CONFIDENCE", "0.15"))
+YOLO_TIMEOUT_SECONDS = 120
 
 def _enable_windows_dpi_awareness() -> None:
     if sys.platform != "win32":
@@ -77,7 +80,7 @@ class AnnotatorApp:
         self.proposals = {}
         self.selected_proposal_id = None
         self.drag_is_proposal = False
-        self.confidence_var = tk.DoubleVar(value=0.25)
+        self._worker_started_at = None
         self.auto_label_var = tk.BooleanVar(value=False)
         self._worker = None
         self._worker_requests = queue.Queue()
@@ -130,9 +133,6 @@ class AnnotatorApp:
         ttk.Button(toolbar, text="Авторазметка YOLO", command=self._run_yolo).pack(side="left", padx=4)
         ttk.Checkbutton(toolbar, text="Авторазметка при открытии нового кадра",
                         variable=self.auto_label_var).pack(side="left", padx=4)
-        ttk.Label(toolbar, text="Confidence").pack(side="left", padx=(8, 2))
-        ttk.Scale(toolbar, from_=0.10, to=0.90, variable=self.confidence_var,
-                  orient="horizontal", length=110).pack(side="left")
         ttk.Label(toolbar, textvariable=self.save_status_var, foreground="#237a35").pack(
             side="right", padx=8)
 
@@ -628,11 +628,12 @@ class AnnotatorApp:
             self._worker_state = "unavailable"
             self.status_var.set("YOLO недоступна: не найдены веса или .venv-ml; ручная разметка доступна")
             return
+        self._yolo_request = {"id": record["image_id"], "image": record["source_path"],
+                              "confidence": YOLO_CONFIDENCE,
+                              "annotations": list(record.get("annotations", []))}
         if self._worker_state == "unavailable":
-            self._yolo_request = {"id": record["image_id"], "image": record["source_path"],
-                                  "confidence": round(self.confidence_var.get(), 2),
-                                  "annotations": list(record.get("annotations", []))}
             self._worker_state = "loading"
+            self._worker_started_at = time.monotonic()
             self.status_var.set("Загрузка модели YOLO…")
             self._worker_thread = threading.Thread(
                 target=self._yolo_worker_loop, args=(str(python), str(model)), daemon=True)
@@ -640,17 +641,25 @@ class AnnotatorApp:
             self.root.after(100, self._poll_yolo_events)
             return
         if self._worker_state == "loading":
-            self._yolo_request = {"id": record["image_id"], "image": record["source_path"],
-                                  "confidence": round(self.confidence_var.get(), 2),
-                                  "annotations": list(record.get("annotations", []))}
             self.status_var.set("Загрузка модели YOLO…")
             return
         if self._worker_state not in {"ready", "busy"}:
             self.status_var.set("YOLO недоступна; ручная разметка доступна")
             return
         self.proposals[record["image_id"]] = []
+        if self._worker_state != "busy":
+            self._worker_started_at = time.monotonic()
+        start_polling = self._worker_state != "busy"
+        if not start_polling:
+            while not self._worker_requests.empty():
+                try:
+                    self._worker_requests.get_nowait()
+                except queue.Empty:
+                    break
         self._worker_state = "busy"
         self._worker_requests.put(self._yolo_request)
+        if start_polling:
+            self.root.after(100, self._poll_yolo_events)
         self.status_var.set("Распознавание кадра…")
         self._refresh_proposal_count()
         self._draw()
@@ -679,46 +688,70 @@ class AnnotatorApp:
                 stdin.write(json.dumps(request) + "\n")
                 stdin.flush()
                 response = stdout.readline()
-                self._worker_events.put(("result", json.loads(response) if response else
-                                         {"id": request["id"], "error": "worker closed"}))
+                if not response:
+                    self._worker_events.put(("result", {"id": request["id"], "error": "worker closed"}))
+                    break
+                self._worker_events.put(("result", json.loads(response)))
             stdin.close()
             process.wait(timeout=20)
         except Exception as error:
             self._worker_events.put(("error", str(error)))
 
     def _poll_yolo_events(self):
+        if (self._worker_state in {"loading", "busy"} and self._worker_started_at is not None
+                and time.monotonic() - self._worker_started_at > YOLO_TIMEOUT_SECONDS):
+            if self._worker and self._worker.poll() is None:
+                self._worker.terminate()
+            self._worker_requests = queue.Queue()
+            self._worker_state = "unavailable"
+            self._worker_started_at = None
+            self.status_var.set(f"Ошибка YOLO: превышено время ожидания {YOLO_TIMEOUT_SECONDS} с; ручная разметка доступна")
+            return
         try:
             while True:
                 kind, data = self._worker_events.get_nowait()
-                if kind in {"error"} or (kind == "ready" and not data.get("ready")):
+                if kind == "error" or (kind == "ready" and not data.get("ready")):
                     self._worker_state = "unavailable"
+                    self._worker_started_at = None
                     message = data if isinstance(data, str) else data.get("error", "ошибка запуска")
                     self.status_var.set(f"YOLO недоступна: {message}; ручная разметка доступна")
                 elif kind == "ready":
                     self._worker_state = "ready"
+                    self._worker_started_at = None
                     device = data.get("device")
                     self.status_var.set("Модель YOLO загружена" + (" · CPU fallback" if device == "cpu" else " · CUDA"))
                     if getattr(self, "_yolo_request", None):
                         self._run_yolo()
                 else:
-                    self._worker_state = "ready"
+                    record = next((row for row in self.records if row["image_id"] == data.get("id")), None)
                     if data.get("error"):
-                        self.status_var.set(f"Ошибка YOLO: {data['error']}; ручная разметка доступна")
+                        worker_stopped = self._worker is not None and self._worker.poll() is not None
+                        self._worker_state = "unavailable" if worker_stopped else (
+                            "busy" if not self._worker_requests.empty() else "ready")
+                        if self._worker_state == "ready":
+                            self._worker_started_at = None
+                        if record and record is self.current:
+                            self.status_var.set(f"Ошибка распознавания: {data['error']}; ручная разметка доступна")
                         continue
-                    record = next((row for row in self.records if row["image_id"] == data["id"]), None)
+                    self._worker_state = "busy" if not self._worker_requests.empty() else "ready"
+                    if self._worker_state == "ready":
+                        self._worker_started_at = None
                     if record:
                         proposals = []
                         for item in data.get("boxes", []):
-                            unit, kind = class_to_label(item["class_id"])
+                            unit, _kind = class_to_label(item["class_id"])
                             box = box_from_crop(item["bbox"], crop_y=data["crop_y"])
                             proposals.append({"proposal_id": f"{data['id']}:{len(proposals)}",
                                               "unit": unit, "zone": proposal_zone(item["class_id"], box),
                                               "bbox": box, "confidence": item["confidence"]})
                         self.proposals[data["id"]] = remove_duplicates(
                             proposals, record.get("annotations", []))
-                        self.status_var.set(f"YOLO: {data.get('duration_seconds', 0):.1f} с · "
-                                            f"VRAM {data.get('vram_mib', 0):.0f} МиБ · "
-                                            f"предложений {len(self.proposals[data['id']])}")
+                        if record is self.current:
+                            count = len(self.proposals[data["id"]])
+                            duration_ms = data.get("duration_seconds", 0) * 1000
+                            message = (f"Найдено {count} объектов за {duration_ms:.0f} мс" if count else
+                                       f"Объекты не обнаружены · {duration_ms:.0f} мс")
+                            self.status_var.set(message)
                     self._refresh_proposal_count()
                     self._draw()
         except queue.Empty:
