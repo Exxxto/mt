@@ -161,6 +161,18 @@ class AnnotatorDataTests(unittest.TestCase):
             self.assertEqual([row["frame_id"] for row in found], [2])
             self.assertEqual(found[0]["match_id"], "match-1")
 
+
+    def test_manual_screenshot_match_folders_keep_train_test_groups_separate(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory) / "manual_screenshots"
+            for match_id in ("match-1", "match-2"):
+                folder = root / match_id
+                folder.mkdir(parents=True)
+                (folder / "frame.png").write_bytes(b"image")
+            found = discover_frames(root)
+            self.assertEqual({row["match_id"] for row in found}, {"match-1", "match-2"})
+            self.assertEqual({row["session_id"] for row in found}, {"manual_screenshots"})
+
     def test_diverse_queue_spreads_frames_across_matches_before_neighbors(self):
         frames = [{"session_id": "s", "match_id": f"m{i}", "frame_id": n}
                   for i in range(3) for n in range(1, 5)]

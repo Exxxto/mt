@@ -283,6 +283,12 @@ def discover_frames(root: str | Path, *, deploy_only: bool = True) -> list[dict]
         if rows or deploy_only:
             return sorted(rows, key=lambda row: (row["session_id"], row["match_id"] or "",
                                                   row["frame_id"] or 0, str(row["path"])))
+    if root.name == "manual_screenshots":
+        return [{"path": path, "session_id": root.name,
+                 "match_id": path.relative_to(root).parts[0], "frame_id": None}
+                for path in sorted(root.rglob("*"))
+                if path.is_file() and path.suffix.lower() in IMAGE_EXTENSIONS
+                and len(path.relative_to(root).parts) > 1]
     return [{"path": path, "session_id": root.name, "match_id": root.name,
              "frame_id": None} for path in sorted(root.rglob("*"))
             if path.is_file() and path.suffix.lower() in IMAGE_EXTENSIONS]
