@@ -78,6 +78,14 @@ The complete suite passed with 270 tests. No geometry, action coordinates, purch
 
 Known limits: unit-star recognition is not currently available in the field/bench readers, so stars generally remain unknown; `unit_limit` is reported as `null` because no limit detector exists; field/bench visual identity depends on the configured local templates. These limits preserve uncertainty rather than fabricating values.
 
+## Future YOLO integration: fixed field objects
+
+The YOLO target_dummy class represents a stationary obstacle, not a controllable unit. When present, its cell is occupied and cannot be used as a deployment destination; track its presence during the match. Exclude it from sale, movement, and merge candidates; do not count it as a purchased character copy, in star calculations, or in army composition. Do not assume that it consumes the army limit. Track whether it is present during the match.
+
+At match start, the field already contains a random character granted without a purchase. Once YOLO is trained and integrated, register that visual detection as a separate initial unit instance. Do not invent a purchase transaction or elixir cost for it. Keep this observation separate from the purchase ledger.
+
+These are integration requirements only. Until the YOLO model is trained, do not change the live strategy or enable new game actions based on these detections.
+
 Run the project suite with:
 
 ```powershell

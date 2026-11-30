@@ -79,6 +79,18 @@ class AnnotatorDataTests(unittest.TestCase):
             save_annotations(path, loaded)
             self.assertEqual(load_annotations(path), loaded)
 
+    def test_target_dummy_is_valid_only_on_the_field(self):
+        record = make_image_record("frame.png", 100, 100, "s", "m", 1)
+        record["status"] = "complete"
+        record["annotations"] = [{
+            "annotation_id": "dummy", "unit": "target_dummy", "zone": "field",
+            "bbox": [10, 20, 30, 50],
+        }]
+        self.assertEqual(validate_annotations([record]), [])
+        record["annotations"][0]["zone"] = "bench"
+        self.assertTrue(any("target_dummy must be on field" in error
+                            for error in validate_annotations([record])))
+
     def test_validation_rejects_bad_boxes_duplicates_and_missing_match(self):
         record = make_image_record("frame.png", 100, 100, "session", None, 1)
         record["status"] = "in_progress"

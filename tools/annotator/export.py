@@ -13,7 +13,7 @@ from pathlib import Path
 
 from PIL import Image
 
-from .data import CATALOG, UNITS, validate_annotations
+from .data import CATALOG, FIELD_ONLY_UNITS, UNITS, validate_annotations
 
 
 def class_mapping() -> dict[str, int]:
@@ -21,6 +21,7 @@ def class_mapping() -> dict[str, int]:
     for item in CATALOG:
         mapping[f"{item['id']}_troop"] = item["troop_class_id"]
         mapping[f"{item['id']}_card"] = item["card_class_id"]
+    mapping["target_dummy"] = max(mapping.values()) + 1
     return mapping
 
 
@@ -119,8 +120,11 @@ def export_dataset(records: list[dict], destination: str | Path, *, seed: int = 
                 x1, y1, x2, y2 = annotation["bbox"]
                 if y1 < crop_y:
                     raise ValueError(f"{record['image_id']}: export crop would cut a labeled object")
-                class_suffix = "card" if annotation["zone"] == "shop" else "troop"
-                class_name = f"{annotation['unit']}_{class_suffix}"
+                if annotation["unit"] in FIELD_ONLY_UNITS:
+                    class_name = annotation["unit"]
+                else:
+                    class_suffix = "card" if annotation["zone"] == "shop" else "troop"
+                    class_name = f"{annotation['unit']}_{class_suffix}"
                 class_id = class_ids[class_name]
                 export_width, export_height = image.width, image.height - crop_y
                 cx = ((x1 + x2) / 2) / export_width
@@ -164,6 +168,7 @@ def export_dataset(records: list[dict], destination: str | Path, *, seed: int = 
         for item in CATALOG:
             names[item["troop_class_id"]] = f"{item['name']} Troop"
             names[item["card_class_id"]] = f"{item['name']} Card"
+        names[class_ids["target_dummy"]] = UNITS["target_dummy"]
         yaml_lines = [f"path: {json.dumps(str(destination).replace(os.sep, '/'))}",
                       "train: images/train", "val: images/val", "test: images/test", "names:"]
         yaml_lines.extend(f"  {index}: {json.dumps(name)}" for index, name in enumerate(names))

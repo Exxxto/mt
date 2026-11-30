@@ -149,6 +149,7 @@ class AnnotatorQueueTests(unittest.TestCase):
         app = object.__new__(AnnotatorApp)
         app.records = [{"annotations": [
             {"unit": "barbarian", "zone": "field"},
+            {"unit": "target_dummy", "zone": "field"},
             {"unit": "archer", "zone": "shop"},
         ]}]
         app.stats_zone_var = Mock()
@@ -158,6 +159,27 @@ class AnnotatorQueueTests(unittest.TestCase):
         self.assertEqual(len(app.statistics_tree.rows), len(UNITS))
         self.assertEqual(app.statistics_tree.rows["barbarian"], (("Barbarian", 1), ()))
         self.assertEqual(app.statistics_tree.rows["archer"], (("Archer", 0), ("zero",)))
+        self.assertEqual(app.statistics_tree.rows["target_dummy"],
+                         (("Target Dummy (Мишень)", 1), ()))
+
+    def test_target_dummy_is_only_selectable_on_the_field(self):
+        class UnitBox:
+            def configure(self, **kwargs):
+                self.values = kwargs["values"]
+
+        app = object.__new__(AnnotatorApp)
+        app.unit_box = UnitBox()
+        app.zone_var = Mock()
+        app.unit_var = Mock()
+        app.zone_var.get.return_value = "Поле"
+        app.unit_var.get.return_value = "Target Dummy (Мишень)"
+        app._zone_changed()
+        self.assertIn("Target Dummy (Мишень)", app.unit_box.values)
+        for zone in ("Скамейка", "Магазин"):
+            app.zone_var.get.return_value = zone
+            app._zone_changed()
+            self.assertNotIn("Target Dummy (Мишень)", app.unit_box.values)
+        app.unit_var.set.assert_called_with("Archer")
 
     def test_merging_same_folder_twice_does_not_duplicate_frames(self):
         with tempfile.TemporaryDirectory() as directory:

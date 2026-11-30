@@ -13,7 +13,8 @@ from tkinter import filedialog, messagebox, simpledialog, ttk
 
 from PIL import Image, ImageTk, UnidentifiedImageError
 
-from .data import (CATALOG, UNITS, add_annotation, annotation_counts, canvas_to_image,
+from .data import (CATALOG, FIELD_ONLY_UNITS, UNITS, add_annotation, annotation_counts,
+                   canvas_to_image,
                    default_workspace, delete_annotation, discover_frames, filtered_record_indices,
                    image_to_canvas, load_annotations_snapshot, make_image_record, new_annotation,
                    normalize_bbox, save_annotations, save_json, update_annotation)
@@ -139,9 +140,11 @@ class AnnotatorApp:
         self.zone_box = ttk.Combobox(panel, state="readonly", values=list(ZONES),
                                      textvariable=self.zone_var)
         self.zone_box.grid(row=1, column=0, sticky="ew", pady=(2, 8))
+        self.zone_box.bind("<<ComboboxSelected>>", lambda _event: self._zone_changed())
         ttk.Label(panel, text="Персонаж").grid(row=2, column=0, sticky="w")
-        ttk.Combobox(panel, state="readonly", values=list(UNITS.values()),
-                     textvariable=self.unit_var).grid(row=3, column=0, sticky="ew", pady=(2, 8))
+        self.unit_box = ttk.Combobox(panel, state="readonly", values=list(UNITS.values()),
+                                      textvariable=self.unit_var)
+        self.unit_box.grid(row=3, column=0, sticky="ew", pady=(2, 8))
         ttk.Button(panel, text="Сохранить объект", command=self._save_object).grid(
             row=4, column=0, sticky="ew", pady=(4, 10))
         ttk.Label(panel, text="Размеченные объекты", font=("Segoe UI", 10, "bold")).grid(
@@ -168,6 +171,14 @@ class AnnotatorApp:
         ttk.Label(navigation, textvariable=self.position_var).pack(side="left", padx=12)
         ttk.Button(navigation, text="Открыть папку", command=self._show_folder).pack(side="right")
         ttk.Button(navigation, text="Экспорт YOLO", command=self._export).pack(side="right", padx=6)
+
+    def _zone_changed(self):
+        field = self.zone_var.get() == "Поле"
+        units = [name for unit, name in UNITS.items()
+                 if field or unit not in FIELD_ONLY_UNITS]
+        self.unit_box.configure(values=units)
+        if self.unit_var.get() not in units:
+            self.unit_var.set(units[0])
 
     def _restore_default_queue(self):
         if self.records:
@@ -547,6 +558,7 @@ class AnnotatorApp:
     def _select_annotation(self, annotation):
         self.selected_annotation_id = annotation["annotation_id"]
         self.zone_var.set(next(label for label, code in ZONES.items() if code == annotation["zone"]))
+        self._zone_changed()
         self.unit_var.set(UNITS.get(annotation["unit"], next(iter(UNITS.values()))) )
         self._refresh_list()
 

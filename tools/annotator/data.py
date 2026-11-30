@@ -23,6 +23,8 @@ IMAGE_EXTENSIONS = {".png", ".jpg", ".jpeg", ".webp", ".bmp"}
 CATALOG_PATH = Path(__file__).with_name("catalog.json")
 CATALOG = json.loads(CATALOG_PATH.read_text(encoding="utf-8"))
 UNITS = {item["id"]: item["name"] for item in CATALOG}
+UNITS["target_dummy"] = "Target Dummy (Мишень)"
+FIELD_ONLY_UNITS = {"target_dummy"}
 
 
 def image_to_canvas(x: float, y: float, *, origin_x: float, origin_y: float,
@@ -228,6 +230,8 @@ def validate_annotations(records: list[dict], *, check_images: bool = False) -> 
                 errors.append(f"{image_id}: missing class {annotation.get('unit')}")
             if annotation.get("zone") not in {"field", "bench", "shop"}:
                 errors.append(f"{image_id}: invalid zone")
+            if annotation.get("unit") in FIELD_ONLY_UNITS and annotation.get("zone") != "field":
+                errors.append(f"{image_id}: {annotation['unit']} must be on field")
             if annotation.get("stars") not in {None, 1, 2, 3, 4}:
                 errors.append(f"{image_id}: invalid star count")
             if annotation.get("variant", "unknown") not in {"normal", "super", "unknown"}:

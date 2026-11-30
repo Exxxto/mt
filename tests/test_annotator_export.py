@@ -25,10 +25,17 @@ class AnnotatorExportTests(unittest.TestCase):
 
     def test_yolo_class_ids_are_fixed_for_troops_and_cards(self):
         mapping = class_mapping()
-        self.assertEqual(len(mapping), 58)
+        original = {f"{item['id']}_{suffix}": item[f"{suffix}_class_id"]
+                    for item in CATALOG for suffix in ("troop", "card")}
+        self.assertEqual(len(mapping), 59)
+        self.assertEqual({name: class_id for name, class_id in mapping.items()
+                          if name != "target_dummy"}, original)
         self.assertEqual(mapping["barbarian_troop"], 4)
         self.assertEqual(mapping["barbarian_card"], 33)
         self.assertEqual(mapping["witch_card"], 57)
+        self.assertEqual(mapping["target_dummy"], 58)
+        self.assertNotIn("target_dummy_troop", mapping)
+        self.assertNotIn("target_dummy_card", mapping)
 
     def test_match_splits_are_deterministic_and_never_split_a_match(self):
         records = [{"session_id": "s", "match_id": f"m{i}", "status": "complete"}
@@ -86,6 +93,20 @@ class AnnotatorExportTests(unittest.TestCase):
             self.assertTrue(all(Path(row["source_path"]).read_bytes() == originals[row["image_id"]]
                                 for row in records))
             self.assertEqual(len(CATALOG), 29)
+
+    def test_target_dummy_exports_as_its_own_yolo_class(self):
+        with tempfile.TemporaryDirectory() as root:
+            records = self._records(root, matches=1)
+            records[0]["annotations"][0]["unit"] = "target_dummy"
+            target = Path(root) / "export"
+            manifest = export_dataset(records, target, seed=7)
+            split = manifest["match_splits"]["session/match-0"]
+            label = next((target / "labels" / split).glob("*.txt")).read_text().split()
+            self.assertEqual(label[0], "58")
+            self.assertEqual(manifest["class_mapping"]["target_dummy"], 58)
+            names = (target / "data.yaml").read_text(encoding="utf-8").splitlines()
+            self.assertTrue(next(line for line in names if line.startswith("  58:")).startswith(
+                '  58: "Target Dummy ('))
 
     def test_incomplete_frames_are_not_exported(self):
         with tempfile.TemporaryDirectory() as root:
